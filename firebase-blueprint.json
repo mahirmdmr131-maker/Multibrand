@@ -1,0 +1,179 @@
+{
+  "entities": {
+    "Sale": {
+      "title": "Sale",
+      "description": "Sales invoice record with customer, items, and billing calculations.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "invoiceNumber": { "type": "string" },
+        "customerId": { "type": "string" },
+        "customerName": { "type": "string" },
+        "totalAmount": { "type": "number" },
+        "paymentMethod": { "type": "string" },
+        "date": { "type": "string" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["id", "invoiceNumber", "totalAmount"]
+    },
+    "Product": {
+      "title": "Product",
+      "description": "Inventory product or raw material.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "price": { "type": "number" },
+        "stock": { "type": "number" },
+        "category": { "type": "string" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["id", "name", "price"]
+    },
+    "Customer": {
+      "title": "Customer",
+      "description": "Customer contact and credit ledger.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "phone": { "type": "string" },
+        "pendingBalance": { "type": "number" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["id", "name"]
+    },
+    "Supplier": {
+      "title": "Supplier",
+      "description": "Raw material and vendor details.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "phone": { "type": "string" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["id", "name"]
+    },
+    "Expense": {
+      "title": "Expense",
+      "description": "Operational and utility expense voucher.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "title": { "type": "string" },
+        "amount": { "type": "number" },
+        "category": { "type": "string" },
+        "date": { "type": "string" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["id", "title", "amount"]
+    },
+    "Purchase": {
+      "title": "Purchase",
+      "description": "Inventory and supplier purchase order.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "invoiceNumber": { "type": "string" },
+        "supplierId": { "type": "string" },
+        "totalAmount": { "type": "number" },
+        "date": { "type": "string" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["id", "totalAmount"]
+    },
+    "FutureOrder": {
+      "title": "FutureOrder",
+      "description": "Scheduled delivery and advance bookings.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "customerId": { "type": "string" },
+        "expectedDeliveryDate": { "type": "string" },
+        "totalAmount": { "type": "number" },
+        "status": { "type": "string" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["id", "totalAmount"]
+    },
+    "Settlement": {
+      "title": "Settlement",
+      "description": "Customer debt payment settlement record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "customerId": { "type": "string" },
+        "amount": { "type": "number" },
+        "date": { "type": "string" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["id", "customerId", "amount"]
+    },
+    "User": {
+      "title": "User",
+      "description": "Staff and management user profile with RBAC.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "username": { "type": "string" },
+        "role": { "type": "string" },
+        "email": { "type": "string" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["id", "username", "role"]
+    },
+    "Role": {
+      "title": "Role",
+      "description": "Custom RBAC permission role.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "permissions": { "type": "string" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["id", "name"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Security and financial change audit trail.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "action": { "type": "string" },
+        "module": { "type": "string" },
+        "timestamp": { "type": "number" },
+        "userId": { "type": "string" }
+      },
+      "required": ["id", "action", "timestamp"]
+    },
+    "CloudBackup": {
+      "title": "CloudBackup",
+      "description": "Full application snapshot backup archive.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "timestamp": { "type": "number" },
+        "createdBy": { "type": "string" },
+        "payload": { "type": "string" }
+      },
+      "required": ["id", "timestamp", "payload"]
+    }
+  },
+  "firestore": {
+    "/sales/{saleId}": { "schema": "Sale", "description": "Collection of sales records." },
+    "/products/{productId}": { "schema": "Product", "description": "Collection of inventory items." },
+    "/customers/{customerId}": { "schema": "Customer", "description": "Collection of customer profiles." },
+    "/suppliers/{supplierId}": { "schema": "Supplier", "description": "Collection of suppliers." },
+    "/expenses/{expenseId}": { "schema": "Expense", "description": "Collection of operational expenses." },
+    "/purchases/{purchaseId}": { "schema": "Purchase", "description": "Collection of supplier purchases." },
+    "/futureOrders/{orderId}": { "schema": "FutureOrder", "description": "Collection of advance scheduled orders." },
+    "/settlements/{settlementId}": { "schema": "Settlement", "description": "Collection of debt settlements." },
+    "/users/{userId}": { "schema": "User", "description": "Collection of authorized users." },
+    "/roles/{roleId}": { "schema": "Role", "description": "Collection of permission roles." },
+    "/auditLogs/{logId}": { "schema": "AuditLog", "description": "Collection of audit trail events." },
+    "/backups/{backupId}": { "schema": "CloudBackup", "description": "Collection of cloud backups." },
+    "/_connection_test/{docId}": { "schema": "CloudBackup", "description": "Health check ping endpoint." }
+  }
+}
