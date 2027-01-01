@@ -1,0 +1,22 @@
+[package]
+name = "am-food-processing-manager"
+version = "10.11.4"
+description = "AM Food Processing Manager Desktop Application"
+authors = ["AM Team"]
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lib]
+name = "am_food_processing_manager_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "am-food-processing-manager"
+path = "src/main.rs"
