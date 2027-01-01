@@ -1,0 +1,19 @@
+{
+  "serverUrl": "http://192.168.1.14:3000",
+  "agentId": "windows-print-agent-01",
+  "agentKey": "PASTE_THE_PRINT_AGENT_KEY_FROM_SERVER_ENV",
+  "pollMs": 2000,
+  "staleJobMs": 600000,
+  "printers": [
+    {
+      "printerId": "receipt-01",
+      "windowsPrinterName": "EPSON TM-T82 Receipt",
+      "mode": "text"
+    },
+    {
+      "printerId": "a4-01",
+      "windowsPrinterName": "HP LaserJet",
+      "mode": "text"
+    }
+  ]
+}
