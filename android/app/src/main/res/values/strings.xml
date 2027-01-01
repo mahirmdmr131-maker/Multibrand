@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">AM MANAGER</string>
+    <string name="title_activity_main">AM MANAGER</string>
+    <string name="package_name">com.amfoodprocessingmanager.app</string>
+    <string name="custom_url_scheme">com.amfoodprocessingmanager.app</string>
+</resources>
