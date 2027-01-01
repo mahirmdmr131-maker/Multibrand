@@ -28,8 +28,6 @@
     "android:build:debug": "npm run android:sync && cd android && ./gradlew assembleDebug",
     "android:build:release": "npm run android:sync && cd android && ./gradlew assembleRelease",
     "android:open": "cap open android",
-    "nodegui:dev": "ts-node nodegui/index.tsx",
-    "nodegui:build": "node scripts/nodegui-build.cjs",
     "setup:lan": "node scripts/setup-lan.cjs",
     "print-agent": "node print-agent/agent.cjs"
   },
@@ -42,8 +40,6 @@
     "@capacitor/network": "^8.0.1",
     "@capacitor/share": "^8.0.1",
     "@google/genai": "^1.38.0",
-    "@nodegui/nodegui": "^0.74.2",
-    "@nodegui/react-nodegui": "^0.14.0",
     "@tauri-apps/api": "^2.11.1",
     "@types/bcryptjs": "^2.4.6",
     "@types/cors": "^2.8.19",
@@ -72,7 +68,6 @@
     "react": "^19.0.0",
     "react-barcode": "^1.6.1",
     "react-dom": "^19.0.0",
-    "react-qr-reader": "^3.0.0-beta-1",
     "recharts": "^2.15.0",
     "socket.io": "^4.8.3",
     "socket.io-client": "^4.8.3",
@@ -81,7 +76,6 @@
     "twilio": "^5.13.0"
   },
   "devDependencies": {
-    "@nodegui/packer": "^1.5.0",
     "@resvg/resvg-js": "^2.6.2",
     "@tauri-apps/cli": "^2.11.4",
     "@types/jsbarcode": "^3.11.4",
@@ -102,9 +96,5 @@
     "typescript": "^5.7.2",
     "vite": "^6.0.3",
     "wait-on": "^9.1.0"
-  },
-  "nodegui": {
-    "appName": "AM MANAGER",
-    "appId": "com.amfoodprocessingmanager.app"
   }
 }
