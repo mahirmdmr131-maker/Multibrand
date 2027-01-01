@@ -21,9 +21,9 @@ service cloud.firestore {
       );
     }
 
-    // Connection ping test endpoint
+    // Connection ping test endpoint (requires sign-in)
     match /_connection_test/{docId} {
-      allow read, write: if true;
+      allow read, write: if isAuthenticated();
     }
 
     match /sales/{saleId} {
@@ -32,8 +32,8 @@ service cloud.firestore {
     }
 
     match /products/{productId} {
-      allow read, create, update: if isAuthenticated();
-      allow delete: if isAdmin();
+      allow read: if isAuthenticated();
+      allow create, update, delete: if isAdmin();
     }
 
     match /customers/{customerId} {
@@ -62,13 +62,23 @@ service cloud.firestore {
     }
 
     match /settlements/{settlementId} {
-      allow read, create, update: if isAuthenticated();
-      allow delete: if isAdmin();
+      allow read: if isAuthenticated();
+      allow create, update, delete: if isAdmin();
     }
 
     match /users/{userId} {
       allow read: if isAuthenticated();
-      allow create, update, delete: if isAdmin() || (isAuthenticated() && request.auth.uid == userId);
+      allow create: if isAdmin() || (
+        isAuthenticated() &&
+        request.auth.uid == userId &&
+        !(request.resource.data.role in ['admin', 'super_admin'])
+      );
+      allow update: if isAdmin() || (
+        isAuthenticated() &&
+        request.auth.uid == userId &&
+        request.resource.data.role == resource.data.role
+      );
+      allow delete: if isAdmin();
     }
 
     match /roles/{roleId} {

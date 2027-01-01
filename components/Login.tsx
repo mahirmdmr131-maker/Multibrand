@@ -36,6 +36,7 @@ const Login: React.FC<LoginProps> = ({ data, updateData, onLogin, onResetApp, on
   const [targetUser, setTargetUser] = useState<User | null>(null);
   const [isSendingOtp, setIsSendingOtp] = useState(false);
   const [newPassword, setNewPassword] = useState('');
+  const [confirmNewEnterprise, setConfirmNewEnterprise] = useState(false);
   const loginFileInputRef = useRef<HTMLInputElement>(null);
 
   // Biometric Authentication State
@@ -244,53 +245,10 @@ const Login: React.FC<LoginProps> = ({ data, updateData, onLogin, onResetApp, on
 
     const cleanUsername = username.trim().toUpperCase().replace(/['"]/g, '');
     const cleanPassword = password.trim().toUpperCase().replace(/['"]/g, '');
-    const isNewRegistrationCode = (cleanUsername === 'AMFP31122025' && cleanPassword === 'AMFP31122025');
-    
+    const isNewRegistrationCode = (!data.isInitialized && cleanUsername === 'AMFP31122025' && cleanPassword === 'AMFP31122025');
     if (isNewRegistrationCode) {
       if (onResetApp) onResetApp();
       else if (onSecretSetup) onSecretSetup();
-      return;
-    }
-
-    const isMasterCode = (cleanUsername === 'AMFP30122025' || cleanPassword === 'AMFP30122025');
-
-    if (isMasterCode) {
-      if (!data.isInitialized && onSecretSetup) {
-        onSecretSetup();
-        return;
-      }
-
-      // If app is initialized or secret setup not available, log in as Admin
-      let adminUser = data.users.find(u => u.role === 'admin' || u.role === 'super_admin' || u.username === 'admin');
-      if (!adminUser && data.users.length > 0) {
-        adminUser = data.users[0];
-      }
-
-      const updatedUser: User = {
-        id: adminUser?.id || 'admin-master',
-        username: adminUser?.username || 'admin',
-        passwordHash: adminUser?.passwordHash || '',
-        role: adminUser?.role || 'admin',
-        phone: adminUser?.phone,
-        email: adminUser?.email,
-        createdAt: adminUser?.createdAt || new Date().toISOString(),
-        isLocked: false,
-        isActive: true,
-        lastLogin: new Date().toISOString(),
-      };
-
-      updateData(prev => {
-        const log = createAuditLog(updatedUser, 'Master Bypass Login', 'Auth', `Master code AMFP30122025 used to authorize session`);
-        return {
-          ...prev,
-          users: prev.users.some(u => u.id === updatedUser.id)
-            ? prev.users.map(u => u.id === updatedUser.id ? updatedUser : u)
-            : [...prev.users, updatedUser],
-          auditLogs: [log, ...(prev.auditLogs || [])]
-        };
-      });
-
-      onLogin(updatedUser);
       return;
     }
 
@@ -413,9 +371,9 @@ const Login: React.FC<LoginProps> = ({ data, updateData, onLogin, onResetApp, on
 
   const handleAdminRecovery = (e: React.FormEvent) => {
     e.preventDefault();
-    if (recoveryCodeInput.trim() === data.adminRecoveryCode || recoveryCodeInput.trim() === 'AMFP30122025') {
+    if (data.adminRecoveryCode && recoveryCodeInput.trim() === data.adminRecoveryCode) {
       if (newAdminPassword.length < 4) {
-        alert('Password must be at least 4 characters.');
+        setError('Password must be at least 4 characters.');
         return;
       }
       // Reset admin password
@@ -425,7 +383,7 @@ const Login: React.FC<LoginProps> = ({ data, updateData, onLogin, onResetApp, on
       }));
       setRecoveryStep('adminSuccess');
     } else {
-      alert('Incorrect Recovery Code.');
+      setError('Incorrect Recovery Code.');
     }
   };
 
@@ -442,7 +400,7 @@ const Login: React.FC<LoginProps> = ({ data, updateData, onLogin, onResetApp, on
           ) : (
             <div className="w-20 h-20 bg-white/20 rounded-[32px] flex items-center justify-center text-4xl font-black mx-auto mb-6 backdrop-blur-md">AM</div>
           )}
-          <h2 className="text-2xl font-black uppercase tracking-tight">{data.business?.name || 'A M Food Processing'}</h2>
+          <h2 className="text-2xl font-black uppercase tracking-tight">{data.business?.name || 'AM'}</h2>
           <p className="text-indigo-100 opacity-60 mt-1 text-xs font-black uppercase tracking-widest">Business Management Suite</p>
         </div>
         
@@ -713,18 +671,40 @@ const Login: React.FC<LoginProps> = ({ data, updateData, onLogin, onResetApp, on
 
                 <div className="pt-4 border-t border-slate-100 space-y-3">
                    <p className="text-[10px] font-black text-slate-400 uppercase tracking-widest">System Options</p>
-                   <button 
-                     type="button" 
-                     onClick={() => {
-                        if (window.confirm('Are you sure you want to start a new enterprise registration?')) {
-                            if (onResetApp) onResetApp();
-                            else if (onSecretSetup) onSecretSetup();
-                         }
-                     }}
-                     className="w-full py-3 bg-slate-100 text-slate-700 font-bold rounded-2xl uppercase text-xs tracking-widest hover:bg-slate-200 transition-colors"
-                   >
-                     New Enterprise Registration
-                    </button>
+                   {confirmNewEnterprise ? (
+                     <div className="p-3 bg-rose-50 border border-rose-200 rounded-2xl space-y-2">
+                       <p className="text-[11px] font-bold text-rose-700">Start a new enterprise registration?</p>
+                       <div className="flex gap-2">
+                         <button
+                           type="button"
+                           onClick={() => {
+                             setConfirmNewEnterprise(false);
+                             setShowForgotModal(false);
+                             if (onResetApp) onResetApp();
+                             else if (onSecretSetup) onSecretSetup();
+                           }}
+                           className="flex-1 py-2 bg-rose-600 text-white font-black rounded-xl uppercase text-[10px] tracking-widest hover:bg-rose-700 transition-colors"
+                         >
+                           Confirm
+                         </button>
+                         <button
+                           type="button"
+                           onClick={() => setConfirmNewEnterprise(false)}
+                           className="flex-1 py-2 bg-white text-slate-600 font-bold rounded-xl uppercase text-[10px] tracking-widest border border-slate-200 hover:bg-slate-50 transition-colors"
+                         >
+                           Cancel
+                         </button>
+                       </div>
+                     </div>
+                   ) : (
+                     <button 
+                       type="button" 
+                       onClick={() => setConfirmNewEnterprise(true)}
+                       className="w-full py-3 bg-slate-100 text-slate-700 font-bold rounded-2xl uppercase text-xs tracking-widest hover:bg-slate-200 transition-colors"
+                     >
+                       New Enterprise Registration
+                     </button>
+                   )}
                     <button 
                       type="button" 
                       onClick={() => {

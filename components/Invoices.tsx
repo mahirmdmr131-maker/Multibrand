@@ -5,7 +5,8 @@ import { IconPrint, IconEdit, IconTrash, IconDuplicate } from './Icons';
 import { printElement, shareOrSaveInvoice, printViaBluetoothThermal, printViaUSBDirectThermal } from '../utils/printer';
 import { saveOrDownloadFile } from '../utils/fileSaver';
 import { canViewSensitiveFinancials } from '../utils/rbac';
-import { queueSaleForCentralPrint } from '../services/apiService';
+import { queueSaleForCentralPrint, cancelSaleOnServer, recordFinanceAdjustment } from '../services/apiService';
+import { useBrands } from '../src/context/BrandContext';
 
 interface InvoicesProps {
   data: AppData;
@@ -58,7 +59,19 @@ const Invoices: React.FC<InvoicesProps> = ({ data, updateData, initialSale, onRe
     dueDate: ''
   });
   
-  const isAdmin = data.currentUser?.role === 'admin' || data.currentUser?.role === 'super_admin';
+  const { selectedBrandId, getBrand } = useBrands();
+  const [brandFilter, setBrandFilter] = useState<'global' | 'all' | string>('global');
+  const [adjustModal, setAdjustModal] = useState<{ type: 'cancel' | 'return' | 'refund' | 'receipt'; sale: Sale } | null>(null);
+  const [adjustAmount, setAdjustAmount] = useState('');
+  const [adjustReason, setAdjustReason] = useState('');
+  const [adjustMethod, setAdjustMethod] = useState('Cash');
+  const [adjustRef, setAdjustRef] = useState('');
+  const [adjustBusy, setAdjustBusy] = useState(false);
+  const [confirmAction, setConfirmAction] = useState<{ text: string; onConfirm: () => void } | null>(null);
+  const [groupSummarySales, setGroupSummarySales] = useState<Sale[] | null>(null);
+
+  const isSuperAdmin = data.currentUser?.role === 'super_admin';
+  const isAdmin = data.currentUser?.role === 'admin' || isSuperAdmin;
   const canSeeRevenue = canViewSensitiveFinancials(data.currentUser, data.roles, 'revenue');
   const canSeeDues = canViewSensitiveFinancials(data.currentUser, data.roles, 'dues');
   const canSeeFinancials = canViewSensitiveFinancials(data.currentUser, data.roles, 'financials');
@@ -110,7 +123,12 @@ const Invoices: React.FC<InvoicesProps> = ({ data, updateData, initialSale, onRe
   };
 
   const filteredSales = useMemo(() => {
+    const activeBrandFilter = brandFilter === 'global' ? selectedBrandId : brandFilter;
     let sales = (data.sales || []).filter(s => !s.isMistake);
+
+    if (activeBrandFilter !== 'all') {
+      sales = sales.filter(s => (s.brandId || 'amfp') === activeBrandFilter);
+    }
 
     // Status Filter
     if (statusFilter === 'Paid') {
@@ -159,7 +177,7 @@ const Invoices: React.FC<InvoicesProps> = ({ data, updateData, initialSale, onRe
       }
       return sortDirection === 'asc' ? comparison : -comparison;
     });
-  }, [data.sales, statusFilter, datePreset, customStartDate, customEndDate, searchTerm, sortKey, sortDirection]);
+  }, [data.sales, brandFilter, selectedBrandId, statusFilter, datePreset, customStartDate, customEndDate, searchTerm, sortKey, sortDirection]);
 
   // Financial Metrics
   const metrics = useMemo(() => {
@@ -247,10 +265,49 @@ const Invoices: React.FC<InvoicesProps> = ({ data, updateData, initialSale, onRe
   const handleCentralQueuePrint = async () => {
     if (!selectedInvoice) return;
     try {
-      await queueSaleForCentralPrint(selectedInvoice, template, (selectedInvoice?.businessSnapshot || data.business));
-      window.alert(`Invoice ${selectedInvoice.invoiceNumber} added to the central print queue.`);
+      await queueSaleForCentralPrint(selectedInvoice, data.templateSettings, (selectedInvoice?.businessSnapshot || data.business));
+      showStatusFeedback(`Invoice ${selectedInvoice.invoiceNumber} added to the central print queue.`);
     } catch (e: any) {
-      window.alert(e.message || 'Could not queue invoice for printing.');
+      showStatusFeedback(e.message || 'Could not queue invoice for printing.');
+    }
+  };
+
+  const handleConfirmAdjust = async () => {
+    if (!adjustModal) return;
+    setAdjustBusy(true);
+    try {
+      const { type, sale } = adjustModal;
+      if (type === 'cancel') {
+        await cancelSaleOnServer(sale.id, adjustReason || 'Cancelled by Super Admin');
+        updateData(prev => ({
+          ...prev,
+          sales: prev.sales.map(s => s.id === sale.id ? { ...s, status: 'Cancelled', cancelledAt: new Date().toISOString() } : s),
+        }));
+        if (selectedInvoice?.id === sale.id) {
+          setSelectedInvoice({ ...sale, status: 'Cancelled' });
+        }
+        showStatusFeedback(`Invoice ${sale.invoiceNumber} reversed/cancelled (audit record preserved).`);
+      } else {
+        const amt = Number(adjustAmount);
+        if (!amt || amt <= 0) throw new Error('Enter a positive amount');
+        await recordFinanceAdjustment(type, {
+          brandId: sale.brandId || 'amfp',
+          saleId: sale.id,
+          amount: amt,
+          reason: adjustReason || `${type} for ${sale.invoiceNumber}`,
+          paymentMethod: adjustMethod,
+          reference: adjustRef || undefined,
+        });
+        showStatusFeedback(`Recorded ${type} of ₹${amt.toFixed(2)} for ${sale.invoiceNumber}.`);
+      }
+      setAdjustModal(null);
+      setAdjustAmount('');
+      setAdjustReason('');
+      setAdjustRef('');
+    } catch (e: any) {
+      showStatusFeedback(e.message || 'Adjustment failed');
+    } finally {
+      setAdjustBusy(false);
     }
   };
 
@@ -332,27 +389,11 @@ const Invoices: React.FC<InvoicesProps> = ({ data, updateData, initialSale, onRe
   };
 
   const deleteInvoice = (saleId: string) => {
-    if (!isAdmin) return;
-    if (!window.confirm('Delete this bill? Record will be preserved safely in the Recycle Bin.')) return;
-    updateData(prev => {
-      const saleToRemove = prev.sales.find(s => s.id === saleId);
-      if (!saleToRemove) return prev;
-      let updatedCustomers = [...prev.customers];
-      if (saleToRemove.paymentMethod === 'Pending' && saleToRemove.customerId) {
-        updatedCustomers = updatedCustomers.map(c => c.id === saleToRemove.customerId ? { ...c, pendingBalance: Math.max(0, (c.pendingBalance || 0) - saleToRemove.totalAmount) } : c);
-      }
-      return { 
-        ...prev, 
-        sales: prev.sales.filter(s => s.id !== saleId), 
-        recycleBin: { 
-          ...prev.recycleBin, 
-          sales: [...(prev.recycleBin?.sales || []), { ...saleToRemove, deletedAt: new Date().toISOString() }] 
-        }, 
-        customers: updatedCustomers 
-      };
-    });
-    if (selectedInvoice?.id === saleId) setSelectedInvoice(null);
-    showStatusFeedback('Invoice moved to Recycle Bin');
+    if (!isSuperAdmin) return;
+    const sale = data.sales.find(s => s.id === saleId);
+    if (!sale) return;
+    setAdjustModal({ type: 'cancel', sale });
+    setAdjustReason('');
   };
 
   const toggleSelectAll = () => {
@@ -373,7 +414,7 @@ const Invoices: React.FC<InvoicesProps> = ({ data, updateData, initialSale, onRe
       : filteredSales;
 
     const rows = [
-      [`Invoice Export (${statusFilter}) - ${(selectedInvoice?.businessSnapshot || data.business)?.name || 'A M Food Processing'}`],
+      [`Invoice Export (${statusFilter}) - ${(selectedInvoice?.businessSnapshot || data.business)?.name || 'AM'}`],
       ['Date', 'Invoice #', 'Customer Name', 'Phone', 'Items Count', 'Payment Mode', 'SubTotal (₹)', 'Tax (₹)', 'Discount (₹)', 'Grand Total (₹)', 'Status']
     ];
 
@@ -401,30 +442,32 @@ const Invoices: React.FC<InvoicesProps> = ({ data, updateData, initialSale, onRe
 
   const handleBatchMarkPaid = (method: PaymentMethod = 'Cash') => {
     if (!isAdmin || selectedIds.length === 0) return;
-    if (!window.confirm(`Mark ${selectedIds.length} selected invoice(s) as Paid via ${method}?`)) return;
-
-    updateData(prev => {
-      let updatedCustomers = [...prev.customers];
-      const updatedSales = prev.sales.map(s => {
-        if (selectedIds.includes(s.id) && s.paymentMethod === 'Pending') {
-          if (s.customerId) {
-            updatedCustomers = updatedCustomers.map(c => c.id === s.customerId ? { ...c, pendingBalance: Math.max(0, (c.pendingBalance || 0) - s.totalAmount) } : c);
-          }
-          return {
-            ...s,
-            paymentMethod: method,
-            isPaid: true,
-            paidDate: new Date().toISOString().split('T')[0]
-          };
-        }
-        return s;
-      });
-
-      return { ...prev, sales: updatedSales, customers: updatedCustomers };
+    setConfirmAction({
+      text: `Mark ${selectedIds.length} selected invoice(s) as Paid via ${method}?`,
+      onConfirm: () => {
+        updateData(prev => {
+          let updatedCustomers = [...prev.customers];
+          const updatedSales = prev.sales.map(s => {
+            if (selectedIds.includes(s.id) && s.paymentMethod === 'Pending') {
+              if (s.customerId) {
+                updatedCustomers = updatedCustomers.map(c => c.id === s.customerId ? { ...c, pendingBalance: Math.max(0, (c.pendingBalance || 0) - s.totalAmount) } : c);
+              }
+              return {
+                ...s,
+                paymentMethod: method,
+                isPaid: true,
+                paidDate: new Date().toISOString().split('T')[0]
+              };
+            }
+            return s;
+          });
+          return { ...prev, sales: updatedSales, customers: updatedCustomers };
+        });
+        setSelectedIds([]);
+        setConfirmAction(null);
+        showStatusFeedback(`Marked selected invoices as Paid via ${method}`);
+      }
     });
-
-    setSelectedIds([]);
-    showStatusFeedback(`Marked selected invoices as Paid via ${method}`);
   };
 
   // Full Screen / Spooler View for Selected Invoice
@@ -455,7 +498,7 @@ const Invoices: React.FC<InvoicesProps> = ({ data, updateData, initialSale, onRe
       upiLabel = `₹${upiPayAmount.toLocaleString()} (Due Balance)`;
     }
 
-    const upiUrl = `upi://pay?pa=${encodeURIComponent((selectedInvoice?.businessSnapshot || data.business)?.upiId || '')}&pn=${encodeURIComponent((selectedInvoice?.businessSnapshot || data.business)?.name || 'A M Food Processing')}&am=${upiPayAmount}&tr=${encodeURIComponent(selectedInvoice.invoiceNumber)}&cu=INR&tn=${encodeURIComponent('Bill #' + selectedInvoice.invoiceNumber)}`;
+    const upiUrl = `upi://pay?pa=${encodeURIComponent((selectedInvoice?.businessSnapshot || data.business)?.upiId || '')}&pn=${encodeURIComponent((selectedInvoice?.businessSnapshot || data.business)?.name || 'AM')}&am=${upiPayAmount}&tr=${encodeURIComponent(selectedInvoice.invoiceNumber)}&cu=INR&tn=${encodeURIComponent('Bill #' + selectedInvoice.invoiceNumber)}`;
 
     return (
       <div className="space-y-6 animate-in fade-in duration-300">
@@ -688,9 +731,12 @@ const Invoices: React.FC<InvoicesProps> = ({ data, updateData, initialSale, onRe
             fontFamily: isThermal ? 'monospace' : 'inherit', 
             color: 'black', 
             boxSizing: 'border-box',
-            overflow: 'hidden',
+            overflow: 'visible',
             wordBreak: 'break-word'
           }}>
+            {(() => {
+              const invBiz: any = selectedInvoice?.businessSnapshot || data.business || {};
+              return (
             <div className={`${(useTemplate && template.compactMode) ? 'p-1' : (isThermal ? 'p-2' : 'p-8')} border-black relative`} style={{ 
               borderWidth: useTemplate ? `${template.borderWeight}px` : '2px',
               borderColor: useTemplate ? template.brandColor : '#000',
@@ -698,7 +744,7 @@ const Invoices: React.FC<InvoicesProps> = ({ data, updateData, initialSale, onRe
               paddingRight: (useTemplate && template.compactMode) ? '1mm' : (isThermal ? '2mm' : '8mm')
             }}>
               {/* CUSTOM DRAGGABLE UPI QR (When placement is custom_drag) */}
-              {useTemplate && template.showUpiQr && (selectedInvoice?.businessSnapshot || data.business)?.upiId && template.upiQrPlacement === 'custom_drag' && (
+              {useTemplate && template.showUpiQr && invBiz?.upiId && template.upiQrPlacement === 'custom_drag' && (
                 <div 
                   style={{
                     position: 'absolute',
@@ -713,22 +759,35 @@ const Invoices: React.FC<InvoicesProps> = ({ data, updateData, initialSale, onRe
                     level="M" 
                   />
                   {template.showUpiIdText && (
-                    <span className="text-[0.55em] font-black mt-1 uppercase text-black">{(selectedInvoice?.businessSnapshot || data.business).upiId}</span>
+                    <span className="text-[0.55em] font-black mt-1 uppercase text-black">{invBiz?.upiId}</span>
                   )}
                 </div>
               )}
 
               <div className="text-center mb-4">
-                {((useTemplate ? template.showLogo : true) && (selectedInvoice?.businessSnapshot || data.business)?.logo) && (
-                  <img src={(selectedInvoice?.businessSnapshot || data.business).logo} alt="Logo" className="mx-auto mb-2 object-contain opacity-90 mix-blend-multiply" style={{ width: useTemplate ? `${template.logoSize * scalingFactor}px` : '60px' }} />
+                {((useTemplate ? template.showLogo : true) && invBiz?.logo) && (
+                  <img src={invBiz.logo} alt="Logo" className="mx-auto mb-2 object-contain opacity-90 mix-blend-multiply" style={{ width: useTemplate ? `${template.logoSize * scalingFactor}px` : '60px' }} />
                 )}
-                <h1 className="font-black uppercase tracking-tighter" style={{ fontSize: '1.6em', color: useTemplate ? template.brandColor : '#000' }}>{(selectedInvoice?.businessSnapshot || data.business)?.name}</h1>
-                <p className="font-bold opacity-75 uppercase tracking-widest" style={{ fontSize: '0.65em' }}>{(selectedInvoice?.businessSnapshot || data.business)?.tagline}</p>
+                <h1 className="font-black uppercase tracking-tighter" style={{ fontSize: '1.6em', color: useTemplate ? template.brandColor : '#000' }}>{invBiz?.name}</h1>
+                {invBiz?.legalEntity && invBiz.legalEntity !== invBiz.name && (
+                  <p className="font-bold opacity-60" style={{ fontSize: '0.58em' }}>{invBiz.legalEntity}</p>
+                )}
+                {invBiz?.tagline && (
+                  <p className="font-bold opacity-75 uppercase tracking-widest" style={{ fontSize: '0.65em' }}>{invBiz.tagline}</p>
+                )}
                 <div className="mt-1 font-medium" style={{ fontSize: '0.6em' }}>
-                  <p>{(selectedInvoice?.businessSnapshot || data.business)?.address}</p>
-                  <p>Ph: {(selectedInvoice?.businessSnapshot || data.business)?.phone} {(selectedInvoice?.businessSnapshot || data.business)?.gst ? `| GSTIN: ${(selectedInvoice?.businessSnapshot || data.business).gst}` : ''}</p>
+                  {invBiz?.address && <p>{invBiz.address}</p>}
+                  <p>
+                    {invBiz?.phone ? `Ph: ${invBiz.phone}` : ''}
+                    {invBiz?.email ? ` | ${invBiz.email}` : ''}
+                    {invBiz?.gst ? ` | GSTIN: ${invBiz.gst}` : ''}
+                    {invBiz?.fssai ? ` | FSSAI: ${invBiz.fssai}` : ''}
+                  </p>
+                  {invBiz?.otherRegistrations && <p className="opacity-70">{invBiz.otherRegistrations}</p>}
                 </div>
-                <h2 className="mt-3 font-black uppercase tracking-[0.2em] py-1 text-white text-center" style={{ backgroundColor: useTemplate ? template.brandColor : '#000', fontSize: '0.75em' }}>Sale Invoice</h2>
+                <h2 className="mt-3 font-black uppercase tracking-[0.2em] py-1 text-white text-center" style={{ backgroundColor: selectedInvoice.status === 'Cancelled' ? '#b91c1c' : (useTemplate ? template.brandColor : '#000'), fontSize: '0.75em' }}>
+                  {selectedInvoice.status === 'Cancelled' ? 'Cancelled Invoice' : (invBiz?.gst ? 'Tax Invoice' : 'Sale Invoice')}
+                </h2>
               </div>
 
               <div className="flex justify-between items-start mb-4 font-black uppercase" style={{ fontSize: '0.65em' }}>
@@ -755,7 +814,7 @@ const Invoices: React.FC<InvoicesProps> = ({ data, updateData, initialSale, onRe
                         level="M" 
                       />
                       {template.showUpiIdText && (
-                        <span className="text-[0.48em] font-mono font-bold mt-0.5 uppercase text-black">{(selectedInvoice?.businessSnapshot || data.business).upiId}</span>
+                        <span className="text-[0.48em] font-mono font-bold mt-0.5 uppercase text-black">{(selectedInvoice?.businessSnapshot || data.business)?.upiId}</span>
                       )}
                     </div>
                   )}
@@ -787,7 +846,18 @@ const Invoices: React.FC<InvoicesProps> = ({ data, updateData, initialSale, onRe
                     <tr key={i}>
                       <td className="py-2 uppercase leading-tight pr-1">
                         {it.productName}
-                        {(useTemplate && template.showSKU) && <div className="text-[0.6em] opacity-40">SKU: AM-{i+1}</div>}
+                        {(useTemplate && template.showSKU && it.sku) && <div className="text-[0.6em] opacity-50">SKU: {it.sku}</div>}
+                        {(it.hsnCode || it.gstPercent) ? (
+                          <div className="text-[0.6em] opacity-50">
+                            {it.hsnCode ? `HSN: ${it.hsnCode}` : ''}{it.hsnCode && it.gstPercent ? ' • ' : ''}{it.gstPercent ? `GST ${it.gstPercent}%` : ''}
+                          </div>
+                        ) : null}
+                        {it.serialOrBatch ? (
+                          <div className="text-[0.6em] opacity-60">S/N / Batch: {it.serialOrBatch}</div>
+                        ) : null}
+                        {it.warrantyNote ? (
+                          <div className="text-[0.6em] opacity-60">Note/Warranty: {it.warrantyNote}</div>
+                        ) : null}
                       </td>
                       <td className="py-2 text-center whitespace-nowrap">{it.quantity} {it.unit}</td>
                       {(useTemplate ? template.showRatePerUnit : true) && <td className="py-2 text-right whitespace-nowrap">₹{it.rate}</td>}
@@ -812,7 +882,7 @@ const Invoices: React.FC<InvoicesProps> = ({ data, updateData, initialSale, onRe
                     </div>
                     {template.showUpiIdText && (
                       <span className="text-[0.55em] font-mono font-black mt-2 uppercase text-slate-900 bg-white px-2.5 py-0.5 rounded-md border border-slate-200">
-                        {(selectedInvoice?.businessSnapshot || data.business).upiId}
+                        {(selectedInvoice?.businessSnapshot || data.business)?.upiId}
                       </span>
                     )}
                     <p className="mt-1 text-[0.5em] font-bold text-slate-400 uppercase tracking-tight">
@@ -875,7 +945,7 @@ const Invoices: React.FC<InvoicesProps> = ({ data, updateData, initialSale, onRe
                         />
                       </div>
                       {template.showUpiIdText && (
-                        <p className="font-mono font-bold mt-1 uppercase" style={{ fontSize: '0.55em' }}>{(selectedInvoice?.businessSnapshot || data.business).upiId}</p>
+                        <p className="font-mono font-bold mt-1 uppercase" style={{ fontSize: '0.55em' }}>{(selectedInvoice?.businessSnapshot || data.business)?.upiId}</p>
                       )}
                       <p className="opacity-50 uppercase font-bold mt-0.5" style={{ fontSize: '0.45em' }}>GPay • PhonePe • Paytm • UPI</p>
                     </div>
@@ -896,38 +966,63 @@ const Invoices: React.FC<InvoicesProps> = ({ data, updateData, initialSale, onRe
                       />
                     </div>
                     {template.showUpiIdText && (
-                      <span className="text-[0.55em] font-mono font-bold mt-1 uppercase text-slate-800">{(selectedInvoice?.businessSnapshot || data.business).upiId}</span>
+                      <span className="text-[0.55em] font-mono font-bold mt-1 uppercase text-slate-800">{(selectedInvoice?.businessSnapshot || data.business)?.upiId}</span>
                     )}
                   </div>
                 </div>
               )}
 
-              {(useTemplate ? template.footerText : true) && (
-                <p className="mt-6 text-center font-bold italic opacity-60" style={{ fontSize: '0.6em' }}>
-                  {applyTemplate(useTemplate ? (template.footerText || "Thank you for your business!") : "Thank you for your business!", selectedInvoice)}
-                </p>
+              {!isThermal && (invBiz?.bankDetails?.accountNumber || invBiz?.bankAccount) && (
+                <div className="mt-4 p-2.5 bg-slate-50 border border-slate-200 rounded-xl text-[0.6em] text-slate-700">
+                  <span className="font-black uppercase mr-1">Bank Details:</span>
+                  {invBiz?.bankDetails?.bankName ? `${invBiz.bankDetails.bankName} • ` : ''}
+                  A/C: <span className="font-mono font-bold">{invBiz?.bankDetails?.accountNumber || invBiz?.bankAccount}</span>
+                  {invBiz?.bankDetails?.ifsc ? ` • IFSC: ${invBiz.bankDetails.ifsc}` : ''}
+                  {invBiz?.bankDetails?.accountHolder ? ` • ${invBiz.bankDetails.accountHolder}` : ''}
+                </div>
               )}
 
+              {!isThermal && !invBiz?.upiId && invBiz?.upiQrImage && (
+                <div className="mt-4 flex justify-center">
+                  <img src={invBiz.upiQrImage} alt="UPI QR" className="w-24 h-24 object-contain border border-slate-200 rounded-lg p-1 bg-white" />
+                </div>
+              )}
+
+              {(useTemplate ? template.footerText : true) || invBiz?.invoiceFooter ? (
+                <p className="mt-6 text-center font-bold italic opacity-70" style={{ fontSize: '0.6em' }}>
+                  {applyTemplate(invBiz?.invoiceFooter || (useTemplate ? (template.footerText || "Thank you for your business!") : "Thank you for your business!"), selectedInvoice)}
+                </p>
+              ) : null}
+
               {(useTemplate ? template.includeSignatures : true) && (
-                <div className="mt-12 mb-2 flex justify-between px-1">
+                <div className="mt-10 mb-2 flex justify-between items-end px-1">
                   <div className="text-center">
-                    <div className="w-16 mx-auto mb-1" style={{ borderTop: `1px solid ${useTemplate ? template.brandColor : '#000'}` }}></div>
-                    <p className="font-black uppercase opacity-60" style={{ fontSize: '0.4em' }}>Receiver</p>
+                    <div className="w-24 mx-auto mb-1" style={{ borderTop: `1px solid ${useTemplate ? template.brandColor : '#000'}` }}></div>
+                    <p className="font-black uppercase opacity-60" style={{ fontSize: '0.45em' }}>Receiver</p>
                   </div>
                   <div className="text-center">
-                    <div className="w-16 mx-auto mb-1" style={{ borderTop: `1px solid ${useTemplate ? template.brandColor : '#000'}` }}></div>
-                    <p className="font-black uppercase opacity-60" style={{ fontSize: '0.4em' }}>Authorized Signatory</p>
+                    {invBiz?.authorizedSignature && (
+                      <img src={invBiz.authorizedSignature} alt="Authorized Signature" className="h-10 mx-auto mb-1 object-contain" />
+                    )}
+                    <div className="w-28 mx-auto mb-1" style={{ borderTop: `1px solid ${useTemplate ? template.brandColor : '#000'}` }}></div>
+                    <p className="font-black uppercase opacity-60" style={{ fontSize: '0.45em' }}>Authorized Signatory</p>
                   </div>
                 </div>
               )}
 
-              <div className="mt-6 text-center border-t border-dotted border-gray-400 pt-3">
-                <p className="font-black uppercase tracking-widest opacity-30" style={{ fontSize: '0.45em' }}>A M Food Processing QC Passed</p>
-                {(useTemplate ? template.termsText : true) && (
-                  <p className="mt-1 font-medium opacity-40 leading-tight" style={{ fontSize: '0.4em' }}>{applyTemplate(useTemplate ? (template.termsText || "") : "", selectedInvoice)}</p>
+              <div className="mt-5 text-center border-t border-dotted border-gray-400 pt-3">
+                <p className="font-black uppercase tracking-widest opacity-40" style={{ fontSize: '0.45em' }}>
+                  {invBiz?.legalEntity || invBiz?.name || 'Authorized Computer Generated Invoice'}
+                </p>
+                {(invBiz?.invoiceTerms || (useTemplate ? template.termsText : '')) && (
+                  <p className="mt-1 font-medium opacity-50 leading-tight" style={{ fontSize: '0.42em' }}>
+                    {applyTemplate(invBiz?.invoiceTerms || (useTemplate ? (template.termsText || "") : ""), selectedInvoice)}
+                  </p>
                 )}
               </div>
             </div>
+              );
+            })()}
           </div>
         </div>
       </div>
@@ -1176,11 +1271,30 @@ const Invoices: React.FC<InvoicesProps> = ({ data, updateData, initialSale, onRe
 
                       {/* Invoice & Date */}
                       <td className="px-6 py-4">
-                        <div className="font-black text-xs text-slate-900 tracking-tight uppercase">
-                          #{sale.invoiceNumber}
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="font-black text-xs text-slate-900 tracking-tight uppercase">
+                            #{sale.invoiceNumber}
+                          </span>
+                          <span className="px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-100 text-indigo-700 text-[9px] font-black uppercase">
+                            {sale.businessSnapshot?.name || getBrand(sale.brandId)?.name || sale.brandId || 'Default'}
+                          </span>
+                          {sale.status === 'Cancelled' && (
+                            <span className="px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 text-[9px] font-black uppercase">
+                              Cancelled
+                            </span>
+                          )}
                         </div>
-                        <div className="text-[11px] font-bold text-slate-400 mt-0.5">
-                          {formatDate(sale.date)}
+                        <div className="flex items-center gap-2 text-[11px] font-bold text-slate-400 mt-0.5">
+                          <span>{formatDate(sale.date)}</span>
+                          {sale.checkoutId && (
+                            <button
+                              type="button"
+                              onClick={() => setGroupSummarySales(data.sales.filter(x => x.checkoutId === sale.checkoutId))}
+                              className="text-[9px] text-amber-700 bg-amber-50 border border-amber-200 px-1.5 py-0.5 rounded font-black hover:bg-amber-100"
+                            >
+                              Group Summary
+                            </button>
+                          )}
                         </div>
                       </td>
 
@@ -1308,24 +1422,47 @@ const Invoices: React.FC<InvoicesProps> = ({ data, updateData, initialSale, onRe
                             </button>
                           )}
 
-                          {/* Admin Edit & Delete */}
-                          {isAdmin && (
+                          {/* Admin Reversal / Return / Refund / Receipt */}
+                          {isSuperAdmin && sale.status !== 'Cancelled' && (
                             <>
-                              <button 
-                                onClick={() => handleQuickEdit(sale)} 
-                                className="p-2 text-slate-400 hover:text-slate-800 hover:bg-slate-100 rounded-xl transition-all" 
-                                title="Edit Invoice Info"
+                              <button
+                                onClick={() => { setAdjustModal({ type: 'receipt', sale }); setAdjustAmount(String(sale.totalAmount)); }}
+                                className="p-2 text-emerald-600 hover:bg-emerald-50 rounded-xl transition-all text-xs font-black"
+                                title="Record Receipt"
                               >
-                                <IconEdit className="w-4 h-4" />
+                                ₹
                               </button>
-                              <button 
-                                onClick={() => deleteInvoice(sale.id)} 
-                                className="p-2 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-xl transition-all" 
-                                title="Move to Recycle Bin"
+                              <button
+                                onClick={() => { setAdjustModal({ type: 'return', sale }); setAdjustAmount(''); }}
+                                className="p-2 text-amber-600 hover:bg-amber-50 rounded-xl transition-all text-xs font-black"
+                                title="Record Return"
+                              >
+                                ↩
+                              </button>
+                              <button
+                                onClick={() => { setAdjustModal({ type: 'refund', sale }); setAdjustAmount(''); }}
+                                className="p-2 text-purple-600 hover:bg-purple-50 rounded-xl transition-all text-xs font-black"
+                                title="Record Refund"
+                              >
+                                ↺
+                              </button>
+                              <button
+                                onClick={() => deleteInvoice(sale.id)}
+                                className="p-2 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-xl transition-all"
+                                title="Cancel Invoice (Reversal)"
                               >
                                 <IconTrash className="w-4 h-4" />
                               </button>
                             </>
+                          )}
+                          {isAdmin && (
+                            <button
+                              onClick={() => handleQuickEdit(sale)}
+                              className="p-2 text-slate-400 hover:text-slate-800 hover:bg-slate-100 rounded-xl transition-all"
+                              title="Edit Invoice Info"
+                            >
+                              <IconEdit className="w-4 h-4" />
+                            </button>
                           )}
                         </div>
                       </td>
@@ -1341,10 +1478,10 @@ const Invoices: React.FC<InvoicesProps> = ({ data, updateData, initialSale, onRe
       {/* HIDDEN PRINTABLE SUMMARY SHEET */}
       <div id="invoices-summary-print" className="hidden print:block p-8 bg-white text-black">
         <div className="text-center border-b-2 border-black pb-4 mb-6">
-          {(selectedInvoice?.businessSnapshot || data.business)?.logo && <img src={(selectedInvoice?.businessSnapshot || data.business).logo} alt="Logo" className="mx-auto h-16 object-contain" />}
-          <h1 className="text-2xl font-black uppercase">{(selectedInvoice?.businessSnapshot || data.business)?.name || 'A M FOOD PROCESSING'}</h1>
-          <p className="text-xs font-bold uppercase">{(selectedInvoice?.businessSnapshot || data.business)?.tagline}</p>
-          <p className="text-xs">{(selectedInvoice?.businessSnapshot || data.business)?.address} | Ph: {(selectedInvoice?.businessSnapshot || data.business)?.phone}</p>
+          {data.business?.logo && <img src={data.business.logo} alt="Logo" className="mx-auto h-16 object-contain" />}
+          <h1 className="text-2xl font-black uppercase">{data.business?.name || 'AM'}</h1>
+          <p className="text-xs font-bold uppercase">{data.business?.tagline}</p>
+          <p className="text-xs">{data.business?.address} | Ph: {data.business?.phone}</p>
           <h2 className="text-base font-black uppercase tracking-wider mt-3 bg-black text-white py-1">INVOICES SUMMARY REPORT</h2>
           <p className="text-xs font-bold mt-1">Generated on: {new Date().toLocaleString()} | Filter: {statusFilter} | Total Records: {filteredSales.length}</p>
         </div>
@@ -1385,6 +1522,126 @@ const Invoices: React.FC<InvoicesProps> = ({ data, updateData, initialSale, onRe
           <div>Verified & Approved Signature</div>
         </div>
       </div>
+
+      {/* Consolidated Checkout Group Payment Summary Modal (NOT A TAX INVOICE) */}
+      {groupSummarySales && groupSummarySales.length > 0 && (
+        <div className="fixed inset-0 z-[150] bg-slate-900/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl p-6 max-w-xl w-full shadow-2xl space-y-4">
+            <div id="invoice-group-summary-print" className="space-y-3 text-black">
+              <div className="text-center border-b-2 border-black pb-3">
+                <div className="inline-block px-3 py-1 bg-black text-white text-[10px] font-black uppercase tracking-widest mb-1">
+                  NOT A TAX INVOICE
+                </div>
+                <h3 className="text-lg font-black uppercase">Consolidated Payment Summary</h3>
+                <p className="text-xs font-mono">Group: {groupSummarySales[0].checkoutId}</p>
+              </div>
+              <table className="w-full text-xs border-collapse">
+                <thead>
+                  <tr className="border-y border-black">
+                    <th className="py-1.5 text-left">Brand</th>
+                    <th className="py-1.5 text-left">Invoice #</th>
+                    <th className="py-1.5 text-left">Method</th>
+                    <th className="py-1.5 text-right">Amount</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {groupSummarySales.map((gs) => (
+                    <tr key={gs.id} className="border-b border-slate-200">
+                      <td className="py-1.5 font-bold">{gs.businessSnapshot?.name || gs.brandId || 'Brand'}</td>
+                      <td className="py-1.5 font-mono">{gs.invoiceNumber}</td>
+                      <td className="py-1.5">{gs.paymentMethod}</td>
+                      <td className="py-1.5 text-right font-bold">₹{Number(gs.totalAmount || 0).toFixed(2)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+                <tfoot>
+                  <tr className="border-t-2 border-black font-black text-sm">
+                    <td colSpan={3} className="py-2 text-right">Total Paid / Billed:</td>
+                    <td className="py-2 text-right">₹{groupSummarySales.reduce((a, b) => a + Number(b.totalAmount || 0), 0).toFixed(2)}</td>
+                  </tr>
+                </tfoot>
+              </table>
+            </div>
+            <div className="flex justify-end gap-2">
+              <button onClick={() => setGroupSummarySales(null)} className="px-4 py-2 rounded-xl bg-slate-100 text-slate-700 text-xs font-bold">Close</button>
+              <button onClick={() => printElement('invoice-group-summary-print', 'Consolidated Payment Summary')} className="px-4 py-2 rounded-xl bg-indigo-600 text-white text-xs font-bold">Print Summary</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Cancel / Return / Refund / Receipt Modal */}
+      {adjustModal && (
+        <div className="fixed inset-0 z-[150] bg-slate-900/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl p-6 max-w-md w-full shadow-2xl space-y-4">
+            <h3 className="text-lg font-black text-slate-800 capitalize">
+              {adjustModal.type === 'cancel' ? 'Cancel Invoice (Reversal)' : `Record ${adjustModal.type}`} — {adjustModal.sale.invoiceNumber}
+            </h3>
+            {adjustModal.type === 'cancel' ? (
+              <p className="text-xs text-slate-600">
+                Issued invoices are never hard-deleted. Cancelling creates a reversal entry, restores product stock, adjusts customer dues, and writes an audit log entry.
+              </p>
+            ) : (
+              <input
+                type="number"
+                step="0.01"
+                placeholder="Amount (₹)"
+                value={adjustAmount}
+                onChange={(e) => setAdjustAmount(e.target.value)}
+                className="w-full px-3 py-2 border border-slate-200 rounded-xl text-sm font-bold"
+              />
+            )}
+            <input
+              type="text"
+              placeholder="Reason / note"
+              value={adjustReason}
+              onChange={(e) => setAdjustReason(e.target.value)}
+              className="w-full px-3 py-2 border border-slate-200 rounded-xl text-sm"
+            />
+            {adjustModal.type !== 'cancel' && (
+              <div className="grid grid-cols-2 gap-2">
+                <select value={adjustMethod} onChange={(e) => setAdjustMethod(e.target.value)} className="px-3 py-2 border border-slate-200 rounded-xl text-xs font-bold">
+                  <option>Cash</option>
+                  <option>UPI</option>
+                  <option>Card</option>
+                  <option>Bank Transfer</option>
+                </select>
+                <input
+                  type="text"
+                  placeholder="Reference / UTR"
+                  value={adjustRef}
+                  onChange={(e) => setAdjustRef(e.target.value)}
+                  className="px-3 py-2 border border-slate-200 rounded-xl text-xs"
+                />
+              </div>
+            )}
+            <div className="flex justify-end gap-2">
+              <button onClick={() => setAdjustModal(null)} className="px-4 py-2 rounded-xl bg-slate-100 text-slate-700 text-xs font-bold">Cancel</button>
+              <button
+                onClick={handleConfirmAdjust}
+                disabled={adjustBusy}
+                className={`px-4 py-2 rounded-xl text-white text-xs font-bold disabled:opacity-60 ${adjustModal.type === 'cancel' ? 'bg-rose-600' : 'bg-indigo-600'}`}
+              >
+                {adjustBusy ? 'Processing...' : adjustModal.type === 'cancel' ? 'Confirm Reversal' : 'Save Entry'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Generic Inline Confirm Modal */}
+      {confirmAction && (
+        <div className="fixed inset-0 z-[150] bg-slate-900/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl p-6 max-w-sm w-full shadow-2xl space-y-4">
+            <h3 className="text-base font-black text-slate-800">Confirm Action</h3>
+            <p className="text-sm text-slate-600">{confirmAction.text}</p>
+            <div className="flex justify-end gap-2">
+              <button onClick={() => setConfirmAction(null)} className="px-4 py-2 rounded-xl bg-slate-100 text-slate-700 text-xs font-bold">Cancel</button>
+              <button onClick={confirmAction.onConfirm} className="px-4 py-2 rounded-xl bg-indigo-600 text-white text-xs font-bold">Confirm</button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

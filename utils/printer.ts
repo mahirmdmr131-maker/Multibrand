@@ -1,4 +1,4 @@
-import { Sale } from '../types';
+import { Sale, Quotation } from '../types';
 import { saveOrDownloadFile, saveOrDownloadBlob } from './fileSaver';
 import html2canvas from 'html2canvas';
 import jsPDF from 'jspdf';
@@ -10,6 +10,28 @@ import { Share } from '@capacitor/share';
 /**
  * Enhanced Printer Utility for Web, Android WebView / Capacitor Apps & Mobile Browsers
  */
+
+const escapeHtml = (value: string): string =>
+  String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+
+const safeColor = (value: unknown, fallback = '#000000'): string => {
+  const s = String(value ?? '').trim();
+  return /^#[0-9a-fA-F]{3,8}$/.test(s) ? s : fallback;
+};
+
+const safeImageUrl = (value: unknown): string => {
+  const s = String(value ?? '').trim();
+  if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(s)) return s;
+  if (/^https?:\/\//i.test(s)) return escapeHtml(s);
+  return '';
+};
+
+let activePrintIframe: HTMLIFrameElement | null = null;
 
 export const printElement = async (elementId: string | HTMLElement, title = 'Invoice') => {
   try {
@@ -31,7 +53,7 @@ export const printElement = async (elementId: string | HTMLElement, title = 'Inv
     // Workaround: Generate PDF and open Share Dialog, which has a native "Print" option
     if (Capacitor.isNativePlatform()) {
       try {
-        const canvas = await html2canvas(targetEl, { scale: 2, useCORS: true });
+        const canvas = await html2canvas(targetEl, { scale: 2, useCORS: true, backgroundColor: '#ffffff' });
         const imgData = canvas.toDataURL('image/png');
         const pdf = new jsPDF({
           orientation: 'portrait',
@@ -57,6 +79,12 @@ export const printElement = async (elementId: string | HTMLElement, title = 'Inv
       return;
     }
 
+    // Remove any previous sandbox iframe cleanly before creating a new one
+    if (activePrintIframe && document.body.contains(activePrintIframe)) {
+      document.body.removeChild(activePrintIframe);
+      activePrintIframe = null;
+    }
+
     // Create isolated hidden iframe
     const iframe = document.createElement('iframe');
     iframe.id = 'print-iframe-sandbox';
@@ -68,6 +96,7 @@ export const printElement = async (elementId: string | HTMLElement, title = 'Inv
     iframe.style.border = '0';
     iframe.style.opacity = '0';
     iframe.style.pointerEvents = 'none';
+    activePrintIframe = iframe;
 
     document.body.appendChild(iframe);
 
@@ -77,25 +106,47 @@ export const printElement = async (elementId: string | HTMLElement, title = 'Inv
       return;
     }
 
+    // Copy active parent styles (<style> & <link rel="stylesheet">) so printing works
+    // identically offline/LAN without waiting on an external Tailwind CDN script.
+    const headStyles: string[] = [];
+    document.querySelectorAll('style, link[rel="stylesheet"]').forEach((node) => {
+      headStyles.push(node.outerHTML);
+    });
+
+    const isThermalEl =
+      targetEl.style.width === '58mm' ||
+      targetEl.style.width === '80mm' ||
+      targetEl.style.fontFamily.toLowerCase().includes('monospace');
+    const pageSizeRule =
+      targetEl.style.width === '58mm'
+        ? '58mm auto'
+        : targetEl.style.width === '80mm'
+          ? '80mm auto'
+          : 'A4 portrait';
+
     const htmlContent = targetEl.outerHTML;
+    const safeTitle = escapeHtml(title);
 
     doc.open();
     doc.write(`
       <!DOCTYPE html>
       <html>
       <head>
-        <title>${title}</title>
+        <title>${safeTitle}</title>
         <meta charset="utf-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        ${headStyles.join('\n')}
         <style>
-          @page { margin: 0; size: auto; }
+          @page { margin: ${isThermalEl ? '0' : '6mm'}; size: ${pageSizeRule}; }
           html, body {
-            margin: 0;
-            padding: 8px;
+            margin: 0 !important;
+            padding: 0 !important;
             background: #ffffff !important;
             color: #000000 !important;
-            font-family: monospace, system-ui, -apple-system, sans-serif;
+            font-family: ${isThermalEl ? 'monospace' : 'Inter, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif'};
             width: 100%;
+            height: auto !important;
+            overflow: visible !important;
             box-sizing: border-box;
           }
           * {
@@ -103,54 +154,79 @@ export const printElement = async (elementId: string | HTMLElement, title = 'Inv
             print-color-adjust: exact !important;
             box-sizing: border-box;
           }
-          .no-print { display: none !important; }
+          .no-print, .no-print * { display: none !important; visibility: hidden !important; }
+          #print-engine, #quotation-print-engine, #consolidated-summary-print, #invoice-group-summary-print {
+            position: static !important;
+            margin: 0 auto !important;
+            box-shadow: none !important;
+            overflow: visible !important;
+            visibility: visible !important;
+            display: block !important;
+            max-width: 100% !important;
+          }
           table { width: 100%; border-collapse: collapse; }
+          tr { page-break-inside: avoid; break-inside: avoid; }
           img { max-width: 100%; height: auto; }
         </style>
-        <script src="https://cdn.tailwindcss.com"></script>
       </head>
       <body>
         <div style="width:100%; margin: 0 auto;">
           ${htmlContent}
         </div>
-        <script>
-          window.onload = function() {
-            setTimeout(function() {
-              window.focus();
-              try {
-                window.print();
-              } catch (e) {
-                console.error(e);
-              }
-            }, 300);
-          };
-        </script>
       </body>
       </html>
     `);
     doc.close();
 
-    // Trigger iframe print
-    setTimeout(() => {
+    // Trigger print exactly once (prevent duplicate browser print dialogs)
+    let printed = false;
+    const cleanup = () => {
+      if (activePrintIframe === iframe) activePrintIframe = null;
+      if (document.body.contains(iframe)) {
+        document.body.removeChild(iframe);
+      }
+    };
+
+    const runPrint = () => {
+      if (printed) return;
+      printed = true;
       try {
-        if (iframe.contentWindow) {
-          iframe.contentWindow.focus();
-          iframe.contentWindow.print();
+        const win = iframe.contentWindow;
+        if (win) {
+          win.addEventListener('afterprint', () => setTimeout(cleanup, 300), { once: true });
+          win.focus();
+          win.print();
         } else {
           window.print();
+          cleanup();
         }
       } catch (err) {
         console.warn('Iframe print failed, falling back to window.print', err);
         window.print();
-      } finally {
-        // Clean up iframe after printing
-        setTimeout(() => {
-          if (document.body.contains(iframe)) {
-            document.body.removeChild(iframe);
-          }
-        }, 3000);
+        cleanup();
       }
-    }, 500);
+      // Fallback cleanup in case afterprint does not fire in some browsers
+      setTimeout(cleanup, 60000);
+    };
+
+    // Wait briefly for copied stylesheets & images inside iframe to finish loading
+    const imgs = Array.from(doc.images || []).filter((img) => !img.complete);
+    const links = Array.from(doc.querySelectorAll('link[rel="stylesheet"]')).filter((lnk: any) => !lnk.sheet);
+    const pending: HTMLElement[] = [...imgs, ...links] as HTMLElement[];
+    if (pending.length > 0) {
+      let settled = 0;
+      const onDone = () => {
+        settled += 1;
+        if (settled >= pending.length) setTimeout(runPrint, 120);
+      };
+      pending.forEach((el) => {
+        el.addEventListener('load', onDone, { once: true });
+        el.addEventListener('error', onDone, { once: true });
+      });
+      setTimeout(runPrint, 1200);
+    } else {
+      setTimeout(runPrint, 200);
+    }
   } catch (e) {
     console.error('Print utility error:', e);
     window.print();
@@ -161,7 +237,7 @@ export const printElement = async (elementId: string | HTMLElement, title = 'Inv
  * Format Sale into raw text for Bluetooth thermal printers or sharing
  */
 export const formatSaleAsText = (sale: Sale, template?: any, business?: any): string => {
-  const storeName = business?.name || template?.businessName || 'A M FOOD PROCESSING';
+  const storeName = business?.name || template?.businessName || 'AM';
   let header = `================================\n        ${storeName}\n`;
   if (business?.tagline) {
     header += `   ${business.tagline}\n`;
@@ -259,7 +335,7 @@ export const formatSaleAsEscPosBytes = (
 ): Uint8Array => {
   const is58 = paperWidth === '58mm';
   const maxCols = is58 ? 32 : 48;
-  const storeName = business?.name || template?.businessName || 'A M FOOD PROCESSING';
+  const storeName = business?.name || template?.businessName || 'AM';
 
   const encoder = new TextEncoder();
   const chunks: Uint8Array[] = [];
@@ -562,7 +638,7 @@ export const printViaSerialDirectThermal = async (
  * Helper to build an offscreen printable DOM element if #print-engine is not currently mounted
  */
 export const createOffscreenInvoiceElement = (sale: Sale, template?: any, business?: any, qrDataUrl?: string): HTMLElement => {
-  const storeName = business?.name || template?.businessName || 'A M FOOD PROCESSING';
+  const storeName = business?.name || template?.businessName || 'AM';
   const container = document.createElement('div');
   container.style.position = 'fixed';
   container.style.left = '-9999px';
@@ -575,9 +651,12 @@ export const createOffscreenInvoiceElement = (sale: Sale, template?: any, busine
   container.style.boxSizing = 'border-box';
   container.style.zIndex = '-999';
 
-  const brandColor = template?.brandColor || '#000000';
+  const brandColor = safeColor(template?.brandColor, '#000000');
   const showRate = template?.showRatePerUnit !== false;
-  const showUpiQr = (template?.showUpiQr !== false) && !!business?.upiId && !!qrDataUrl;
+  const safeQrUrl = safeImageUrl(qrDataUrl);
+  const safeLogoUrl = safeImageUrl(business?.logo);
+  const safeSigUrl = safeImageUrl(business?.authorizedSignature);
+  const showUpiQr = (template?.showUpiQr !== false) && !!business?.upiId && !!safeQrUrl;
   const upiPlacement = template?.upiQrPlacement || 'payment_section';
 
   // Calculate dynamic UPI payment target amount
@@ -594,13 +673,16 @@ export const createOffscreenInvoiceElement = (sale: Sale, template?: any, busine
     upiContextLabel = `₹${upiPayAmount.toLocaleString()} (Due Balance)`;
   }
 
-  let itemsHtml = sale.items.map((it, idx) => `
+  let itemsHtml = sale.items.map((it) => `
     <tr style="border-bottom: 1px solid #e5e7eb; font-size: 13px;">
       <td style="padding: 8px 4px; font-weight: 600; text-transform: uppercase;">
-        ${it.productName || 'Item'}
-        ${template?.showSKU ? `<div style="font-size: 10px; color: #6b7280;">SKU: AM-${idx + 1}</div>` : ''}
+        ${escapeHtml(it.productName || 'Item')}
+        ${template?.showSKU && it.sku ? `<div style="font-size: 10px; color: #6b7280;">SKU: ${escapeHtml(it.sku)}</div>` : ''}
+        ${it.hsnCode ? `<div style="font-size: 10px; color: #6b7280;">HSN: ${escapeHtml(it.hsnCode)}${it.gstPercent ? ` • GST ${it.gstPercent}%` : ''}</div>` : (it.gstPercent ? `<div style="font-size: 10px; color: #6b7280;">GST ${it.gstPercent}%</div>` : '')}
+        ${it.serialOrBatch ? `<div style="font-size: 10px; color: #475569;">S/N / Batch: ${escapeHtml(it.serialOrBatch)}</div>` : ''}
+        ${it.warrantyNote ? `<div style="font-size: 10px; color: #475569;">Note/Warranty: ${escapeHtml(it.warrantyNote)}</div>` : ''}
       </td>
-      <td style="padding: 8px 4px; text-align: center; font-weight: 600;">${it.quantity} ${it.unit || ''}</td>
+      <td style="padding: 8px 4px; text-align: center; font-weight: 600;">${it.quantity} ${escapeHtml(it.unit || '')}</td>
       ${showRate ? `<td style="padding: 8px 4px; text-align: right; font-weight: 600;">₹${it.rate}</td>` : ''}
       <td style="padding: 8px 4px; text-align: right; font-weight: 700;">₹${it.total.toLocaleString()}</td>
     </tr>
@@ -612,8 +694,8 @@ export const createOffscreenInvoiceElement = (sale: Sale, template?: any, busine
       <div style="font-weight: 800; text-transform: uppercase; color: #4b5563; margin-bottom: 4px;">Split Tender Breakdown:</div>
       ${sale.splitPayments.map(sp => `
         <div style="display: flex; justify-content: space-between; margin-bottom: 2px; color: #1e293b;">
-          <span>• ${sp.method} ${sp.reference ? `<span style="color:#64748b; font-size:10px;">(${sp.reference})</span>` : ''}</span>
-          <span style="font-weight: 700;">₹${sp.amount.toLocaleString()}</span>
+          <span>• ${escapeHtml(sp.method)} ${sp.reference ? `<span style="color:#64748b; font-size:10px;">(${escapeHtml(sp.reference)})</span>` : ''}</span>
+          <span style="font-weight: 700;">₹${Number(sp.amount || 0).toLocaleString()}</span>
         </div>
       `).join('')}
       ${sale.amountPaid !== undefined && sale.amountPaid < sale.totalAmount ? `
@@ -625,36 +707,37 @@ export const createOffscreenInvoiceElement = (sale: Sale, template?: any, busine
     </div>
   ` : '';
 
+  const safeUpiText = escapeHtml(business?.upiId || '');
   const qrBoxHtml = showUpiQr ? `
     <div style="flex: 1; max-width: 250px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 12px; padding: 12px; text-align: center; margin-right: 24px;">
-      <div style="font-size: 11px; font-weight: 800; text-transform: uppercase; color: #1e293b; margin-bottom: 6px; letter-spacing: 0.5px;">Scan & Pay ${upiContextLabel}</div>
-      <img src="${qrDataUrl}" style="width: ${template?.upiQrSize || 85}px; height: ${template?.upiQrSize || 85}px; margin: 0 auto; display: block; background: #ffffff; padding: 4px; border-radius: 8px; border: 1px solid #cbd5e1;" />
-      ${template?.showUpiIdText !== false ? `<div style="font-size: 10px; font-family: monospace; font-weight: 800; text-transform: uppercase; color: #0f172a; margin-top: 6px; background: #ffffff; padding: 2px 8px; border-radius: 4px; border: 1px solid #e2e8f0; display: inline-block;">${business.upiId}</div>` : ''}
+      <div style="font-size: 11px; font-weight: 800; text-transform: uppercase; color: #1e293b; margin-bottom: 6px; letter-spacing: 0.5px;">Scan & Pay ${escapeHtml(upiContextLabel)}</div>
+      <img src="${safeQrUrl}" style="width: ${Number(template?.upiQrSize) || 85}px; height: ${Number(template?.upiQrSize) || 85}px; margin: 0 auto; display: block; background: #ffffff; padding: 4px; border-radius: 8px; border: 1px solid #cbd5e1;" />
+      ${template?.showUpiIdText !== false ? `<div style="font-size: 10px; font-family: monospace; font-weight: 800; text-transform: uppercase; color: #0f172a; margin-top: 6px; background: #ffffff; padding: 2px 8px; border-radius: 4px; border: 1px solid #e2e8f0; display: inline-block;">${safeUpiText}</div>` : ''}
       <div style="font-size: 9px; font-weight: 700; color: #64748b; text-transform: uppercase; margin-top: 4px;">GPay • PhonePe • Paytm • BHIM</div>
     </div>
   ` : '';
 
   const headerQrHtml = (showUpiQr && upiPlacement === 'header_right') ? `
     <div style="margin-top: 8px; padding: 6px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; text-align: center; display: inline-block;">
-      <div style="font-size: 8px; font-weight: 800; color: #4338ca; text-transform: uppercase;">UPI Pay ${upiContextLabel}</div>
-      <img src="${qrDataUrl}" style="width: 60px; height: 60px; display: block; margin: 2px auto;" />
-      ${template?.showUpiIdText !== false ? `<div style="font-size: 7px; font-family: monospace; font-weight: 700;">${business.upiId}</div>` : ''}
+      <div style="font-size: 8px; font-weight: 800; color: #4338ca; text-transform: uppercase;">UPI Pay ${escapeHtml(upiContextLabel)}</div>
+      <img src="${safeQrUrl}" style="width: 60px; height: 60px; display: block; margin: 2px auto;" />
+      ${template?.showUpiIdText !== false ? `<div style="font-size: 7px; font-family: monospace; font-weight: 700;">${safeUpiText}</div>` : ''}
     </div>
   ` : '';
 
   const customDragQrHtml = (showUpiQr && upiPlacement === 'custom_drag') ? `
-    <div style="position: absolute; left: ${template?.upiQrX || 20}px; top: ${template?.upiQrY || 20}px; background: #ffffff; padding: 6px; border: 1px solid #e2e8f0; border-radius: 8px; text-align: center; z-index: 10;">
-      <img src="${qrDataUrl}" style="width: ${template?.upiQrSize || 80}px; height: ${template?.upiQrSize || 80}px; display: block;" />
-      ${template?.showUpiIdText !== false ? `<div style="font-size: 8px; font-weight: 700; text-transform: uppercase; margin-top: 2px;">${business.upiId}</div>` : ''}
+    <div style="position: absolute; left: ${Number(template?.upiQrX) || 20}px; top: ${Number(template?.upiQrY) || 20}px; background: #ffffff; padding: 6px; border: 1px solid #e2e8f0; border-radius: 8px; text-align: center; z-index: 10;">
+      <img src="${safeQrUrl}" style="width: ${Number(template?.upiQrSize) || 80}px; height: ${Number(template?.upiQrSize) || 80}px; display: block;" />
+      ${template?.showUpiIdText !== false ? `<div style="font-size: 8px; font-weight: 700; text-transform: uppercase; margin-top: 2px;">${safeUpiText}</div>` : ''}
     </div>
   ` : '';
 
   const footerQrHtml = (showUpiQr && upiPlacement === 'footer_center') ? `
     <div style="margin: 16px auto; text-align: center;">
       <div style="display: inline-block; padding: 10px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 12px; text-align: center;">
-        <div style="font-size: 10px; font-weight: 800; text-transform: uppercase; color: #1e293b; margin-bottom: 4px;">Scan with Any UPI App to Pay ${upiContextLabel}</div>
-        <img src="${qrDataUrl}" style="width: ${template?.upiQrSize || 80}px; height: ${template?.upiQrSize || 80}px; margin: 0 auto; display: block;" />
-        ${template?.showUpiIdText !== false ? `<div style="font-size: 9px; font-family: monospace; font-weight: 800; margin-top: 4px;">${business.upiId}</div>` : ''}
+        <div style="font-size: 10px; font-weight: 800; text-transform: uppercase; color: #1e293b; margin-bottom: 4px;">Scan with Any UPI App to Pay ${escapeHtml(upiContextLabel)}</div>
+        <img src="${safeQrUrl}" style="width: ${Number(template?.upiQrSize) || 80}px; height: ${Number(template?.upiQrSize) || 80}px; margin: 0 auto; display: block;" />
+        ${template?.showUpiIdText !== false ? `<div style="font-size: 9px; font-family: monospace; font-weight: 800; margin-top: 4px;">${safeUpiText}</div>` : ''}
       </div>
     </div>
   ` : '';
@@ -664,28 +747,30 @@ export const createOffscreenInvoiceElement = (sale: Sale, template?: any, busine
       ${customDragQrHtml}
 
       <div style="text-align: center; margin-bottom: 16px;">
-        ${business?.logo ? `<img src="${business.logo}" style="max-height: 60px; margin: 0 auto 8px auto; display: block;" />` : ''}
-        <h1 style="margin: 0; font-size: 24px; font-weight: 900; text-transform: uppercase; color: ${brandColor};">${storeName}</h1>
-        ${business?.tagline ? `<p style="margin: 2px 0 0 0; font-size: 12px; font-weight: 700; text-transform: uppercase; color: #4b5563;">${business.tagline}</p>` : ''}
+        ${safeLogoUrl ? `<img src="${safeLogoUrl}" style="max-height: 60px; margin: 0 auto 8px auto; display: block;" />` : ''}
+        <h1 style="margin: 0; font-size: 24px; font-weight: 900; text-transform: uppercase; color: ${brandColor};">${escapeHtml(storeName)}</h1>
+        ${business?.legalEntity && business.legalEntity !== storeName ? `<p style="margin: 2px 0 0 0; font-size: 10px; font-weight: 700; color: #6b7280;">${escapeHtml(business.legalEntity)}</p>` : ''}
+        ${business?.tagline ? `<p style="margin: 2px 0 0 0; font-size: 12px; font-weight: 700; text-transform: uppercase; color: #4b5563;">${escapeHtml(business.tagline)}</p>` : ''}
         <div style="font-size: 11px; margin-top: 4px; color: #374151;">
-          ${business?.address ? `<p style="margin: 2px 0;">${business.address}</p>` : ''}
-          ${business?.phone ? `<p style="margin: 2px 0;">Ph: ${business.phone} ${business?.gst ? `| GSTIN: ${business.gst}` : ''}</p>` : ''}
+          ${business?.address ? `<p style="margin: 2px 0;">${escapeHtml(business.address)}</p>` : ''}
+          ${(business?.phone || business?.gst || business?.fssai) ? `<p style="margin: 2px 0;">${business?.phone ? `Ph: ${escapeHtml(business.phone)}` : ''}${business?.email ? ` | ${escapeHtml(business.email)}` : ''}${business?.gst ? ` | GSTIN: ${escapeHtml(business.gst)}` : ''}${business?.fssai ? ` | FSSAI: ${escapeHtml(business.fssai)}` : ''}</p>` : ''}
+          ${business?.otherRegistrations ? `<p style="margin: 2px 0; font-size: 10px; color: #6b7280;">${escapeHtml(business.otherRegistrations)}</p>` : ''}
         </div>
-        <div style="background-color: ${brandColor}; color: #ffffff; font-weight: 900; text-transform: uppercase; letter-spacing: 2px; padding: 4px 0; margin-top: 10px; font-size: 13px;">
-          SALE INVOICE
+        <div style="background-color: ${sale.status === 'Cancelled' ? '#b91c1c' : brandColor}; color: #ffffff; font-weight: 900; text-transform: uppercase; letter-spacing: 2px; padding: 4px 0; margin-top: 10px; font-size: 13px;">
+          ${sale.status === 'Cancelled' ? 'CANCELLED INVOICE' : (business?.gst ? 'TAX INVOICE' : 'SALE INVOICE')}
         </div>
       </div>
 
       <div style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 16px; font-size: 12px; text-transform: uppercase;">
         <div>
           <span style="color: #6b7280; font-weight: 700;">BILLED TO:</span>
-          <div style="font-size: 15px; font-weight: 800; color: #111827;">${sale.customerName}</div>
-          ${sale.customerContact ? `<div style="font-size: 12px; font-weight: 600; color: #4b5563;">Ph: ${sale.customerContact}</div>` : ''}
+          <div style="font-size: 15px; font-weight: 800; color: #111827;">${escapeHtml(sale.customerName)}</div>
+          ${sale.customerContact ? `<div style="font-size: 12px; font-weight: 600; color: #4b5563;">Ph: ${escapeHtml(sale.customerContact)}</div>` : ''}
         </div>
         <div style="text-align: right;">
-          <div style="font-weight: 800;">INV #: ${sale.invoiceNumber}</div>
-          <div style="color: #4b5563; font-weight: 600;">DATE: ${sale.date}</div>
-          <div style="color: #6b7280; font-size: 10px;">MODE: ${sale.paymentMethod}</div>
+          <div style="font-weight: 800;">INV #: ${escapeHtml(sale.invoiceNumber)}</div>
+          <div style="color: #4b5563; font-weight: 600;">DATE: ${escapeHtml(sale.date)}</div>
+          <div style="color: #6b7280; font-size: 10px;">MODE: ${escapeHtml(sale.paymentMethod)}</div>
           ${headerQrHtml}
         </div>
       </div>
@@ -729,7 +814,7 @@ export const createOffscreenInvoiceElement = (sale: Sale, template?: any, busine
             <span>₹${sale.totalAmount.toLocaleString()}</span>
           </div>
           <div style="font-size: 11px; color: #6b7280; text-align: right; margin-top: 4px;">
-            Status: ${sale.isPaid ? 'PAID' : 'PENDING'} (${sale.paymentMethod})
+            Status: ${sale.isPaid ? 'PAID' : 'PENDING'} (${escapeHtml(sale.paymentMethod)})
           </div>
           ${splitBreakdownHtml}
         </div>
@@ -737,9 +822,27 @@ export const createOffscreenInvoiceElement = (sale: Sale, template?: any, busine
 
       ${footerQrHtml}
 
-      <div style="margin-top: 24px; text-align: center; border-top: 1px dotted #9ca3af; padding-top: 12px; font-size: 11px; color: #4b5563;">
-        <p style="margin: 0; font-weight: 700;">${template?.footerText || 'Thank you for your business!'}</p>
-        ${template?.termsText ? `<p style="margin: 4px 0 0 0; font-size: 9px; color: #6b7280;">${template.termsText}</p>` : ''}
+      ${(business?.bankDetails?.accountNumber || business?.bankAccount) ? `
+        <div style="margin-top: 14px; padding: 8px 12px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; font-size: 10px; color: #334155;">
+          <strong>Bank Details:</strong>
+          ${business?.bankDetails?.bankName ? escapeHtml(business.bankDetails.bankName) + ' • ' : ''}
+          A/C: ${escapeHtml(business?.bankDetails?.accountNumber || business?.bankAccount)}
+          ${business?.bankDetails?.ifsc ? ' • IFSC: ' + escapeHtml(business.bankDetails.ifsc) : ''}
+          ${business?.bankDetails?.accountHolder ? ' • ' + escapeHtml(business.bankDetails.accountHolder) : ''}
+        </div>
+      ` : ''}
+
+      <div style="margin-top: 24px; display: flex; justify-content: space-between; align-items: flex-end; font-size: 10px; color: #4b5563;">
+        <div>Receiver Signature</div>
+        <div style="text-align: center;">
+          ${safeSigUrl ? `<img src="${safeSigUrl}" style="max-height: 44px; margin: 0 auto 4px auto; display: block;" />` : ''}
+          <div style="border-top: 1px solid ${brandColor}; padding-top: 3px; min-width: 130px; font-weight: 700;">Authorized Signatory</div>
+        </div>
+      </div>
+
+      <div style="margin-top: 16px; text-align: center; border-top: 1px dotted #9ca3af; padding-top: 12px; font-size: 11px; color: #4b5563;">
+        <p style="margin: 0; font-weight: 700;">${escapeHtml(business?.invoiceFooter || template?.footerText || 'Thank you for your business!')}</p>
+        ${(business?.invoiceTerms || template?.termsText) ? `<p style="margin: 4px 0 0 0; font-size: 9px; color: #6b7280;">${escapeHtml(business?.invoiceTerms || template?.termsText)}</p>` : ''}
       </div>
     </div>
   `;
@@ -773,12 +876,12 @@ export const shareOrSaveInvoice = async (
 
   if (mode === 'html') {
     const textContent = formatSaleAsText(sale, template, business);
-    const htmlContent = targetElement ? targetElement.outerHTML : `<pre>${textContent}</pre>`;
+    const htmlContent = targetElement ? targetElement.outerHTML : `<pre>${escapeHtml(textContent)}</pre>`;
     
     const invoiceHtml = `<!DOCTYPE html>
   <html>
   <head>
-    <title>Invoice #${sale.invoiceNumber}</title>
+    <title>Invoice #${escapeHtml(sale.invoiceNumber)}</title>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <style>
@@ -801,7 +904,7 @@ export const shareOrSaveInvoice = async (
     let qrDataUrl = '';
     if (business?.upiId && (template?.showUpiQr !== false)) {
       try {
-        const upiValue = `upi://pay?pa=${encodeURIComponent(business.upiId)}&pn=${encodeURIComponent(business.name || 'A M Food Processing')}&am=${upiPayAmount}&tr=${encodeURIComponent(sale.invoiceNumber)}&cu=INR&tn=${encodeURIComponent('Bill #' + sale.invoiceNumber)}`;
+        const upiValue = `upi://pay?pa=${encodeURIComponent(business.upiId)}&pn=${encodeURIComponent(business.name || 'AM')}&am=${upiPayAmount}&tr=${encodeURIComponent(sale.invoiceNumber)}&cu=INR&tn=${encodeURIComponent('Bill #' + sale.invoiceNumber)}`;
         qrDataUrl = await QRCode.toDataURL(upiValue, { margin: 1, width: (template?.upiQrSize || 85) * 2 });
       } catch (err) {
         console.warn('Failed to generate offscreen UPI QR data URL', err);
@@ -837,7 +940,7 @@ export const shareOrSaveInvoice = async (
     const filename = `Invoice_${sale.invoiceNumber.replace(/[^a-zA-Z0-9_-]/g, '_')}.pdf`;
     
     if (mode === 'whatsapp') {
-      const storeName = business?.name || 'A M Food Processing';
+      const storeName = business?.name || 'AM';
       const itemsList = sale.items
         .map(it => `• ${it.productName}: ${it.quantity}${it.unit || ''} @ ₹${it.rate} = ₹${it.total.toLocaleString()}`)
         .join('\n');
@@ -913,7 +1016,11 @@ export const shareOrSaveInvoice = async (
         ? `https://api.whatsapp.com/send?phone=${rawPhone}&text=${encodedMsg}`
         : `https://api.whatsapp.com/send?text=${encodedMsg}`;
       
-      window.open(waUrl, '_blank');
+      const link = document.createElement('a');
+      link.href = waUrl;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      link.click();
       return { success: true, message: 'PDF Invoice downloaded & WhatsApp opened' };
     } else {
       await saveOrDownloadBlob(filename, pdfBlob);
@@ -921,12 +1028,127 @@ export const shareOrSaveInvoice = async (
     }
   } catch (err) {
     console.error('PDF Generation or WhatsApp share failed', err);
-    alert('Could not generate PDF invoice. Please check print permissions.');
-    return { success: false, message: 'Failed to generate PDF' };
+    return { success: false, message: 'Could not generate PDF invoice. Please try printing directly.' };
   } finally {
     if (createdTemporaryElement && tempEl && document.body.contains(tempEl)) {
       document.body.removeChild(tempEl);
     }
+  }
+};
+
+/**
+ * Generate PDF or share a Quotation via WhatsApp / Native Share
+ */
+export const shareOrSaveQuotation = async (
+  quotation: Quotation,
+  business?: any,
+  mode: 'pdf' | 'whatsapp' = 'pdf'
+): Promise<{ success: boolean; message: string }> => {
+  const targetElement = document.getElementById('quotation-print-engine');
+  if (!targetElement) {
+    return { success: false, message: 'Open the quotation preview first before exporting PDF.' };
+  }
+
+  try {
+    const canvas = await html2canvas(targetElement, {
+      scale: 2.2,
+      useCORS: true,
+      logging: false,
+      backgroundColor: '#ffffff',
+    });
+    const imgData = canvas.toDataURL('image/png');
+    const pdf = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+    const pdfWidth = pdf.internal.pageSize.getWidth();
+    const pdfHeight = (canvas.height * pdfWidth) / canvas.width;
+    const pageHeight = pdf.internal.pageSize.getHeight();
+
+    let heightLeft = pdfHeight;
+    let position = 0;
+    pdf.addImage(imgData, 'PNG', 0, position, pdfWidth, pdfHeight);
+    heightLeft -= pageHeight;
+    while (heightLeft > 0) {
+      position -= pageHeight;
+      pdf.addPage();
+      pdf.addImage(imgData, 'PNG', 0, position, pdfWidth, pdfHeight);
+      heightLeft -= pageHeight;
+    }
+
+    const pdfBlob = pdf.output('blob');
+    const filename = `Quotation_${quotation.quotationNumber.replace(/[^a-zA-Z0-9_-]/g, '_')}.pdf`;
+
+    if (mode === 'whatsapp') {
+      const storeName = business?.name || quotation.businessSnapshot?.name || 'Business';
+      const itemsList = quotation.items
+        .map((it) => `• ${it.productName}: ${it.quantity} ${it.unit || ''} @ ₹${it.rate} = ₹${Number(it.total || 0).toLocaleString()}`)
+        .join('\n');
+      const msg =
+        `📄 *QUOTATION #${quotation.quotationNumber}* _(Not a Tax Invoice)_\n` +
+        `🏢 *${storeName}*\n` +
+        `📅 *Date*: ${quotation.date} | *Valid Until*: ${quotation.validUntil}\n` +
+        `👤 *Customer*: ${quotation.customerName}\n\n` +
+        `*Quoted Items*:\n${itemsList}\n\n` +
+        `💰 *Estimated Total*: ₹${Number(quotation.totalAmount || 0).toLocaleString()}\n` +
+        (quotation.notes ? `📝 ${quotation.notes}\n` : '') +
+        `\n_PDF Quotation generated as ${filename}._`;
+
+      if (Capacitor.isNativePlatform()) {
+        try {
+          const base64Data = await new Promise<string>((resolve) => {
+            const reader = new FileReader();
+            reader.onloadend = () => resolve(reader.result as string);
+            reader.readAsDataURL(pdfBlob);
+          });
+          const cacheResult = await Filesystem.writeFile({
+            path: filename,
+            data: base64Data.split(',')[1],
+            directory: Directory.Cache,
+          });
+          await Share.share({
+            title: `Quotation #${quotation.quotationNumber}`,
+            text: msg,
+            url: cacheResult.uri,
+            dialogTitle: 'Share Quotation PDF',
+          });
+          return { success: true, message: 'Opened share dialog with Quotation PDF.' };
+        } catch (nativeErr) {
+          console.warn('Capacitor quotation share fallback:', nativeErr);
+        }
+      }
+
+      const pdfFile = new File([pdfBlob], filename, { type: 'application/pdf' });
+      if (navigator.share && navigator.canShare && navigator.canShare({ files: [pdfFile] })) {
+        try {
+          await navigator.share({
+            title: `Quotation #${quotation.quotationNumber}`,
+            text: msg,
+            files: [pdfFile],
+          });
+          return { success: true, message: 'Quotation PDF shared.' };
+        } catch (e: any) {
+          if (e?.name === 'AbortError') return { success: false, message: 'Share cancelled.' };
+        }
+      }
+
+      await saveOrDownloadBlob(filename, pdfBlob);
+      let rawPhone = (quotation.customerContact || '').replace(/\D/g, '');
+      if (rawPhone.length === 10) rawPhone = `91${rawPhone}`;
+      const encoded = encodeURIComponent(msg);
+      const waUrl = rawPhone
+        ? `https://api.whatsapp.com/send?phone=${rawPhone}&text=${encoded}`
+        : `https://api.whatsapp.com/send?text=${encoded}`;
+      const link = document.createElement('a');
+      link.href = waUrl;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      link.click();
+      return { success: true, message: 'Quotation PDF downloaded & WhatsApp prepared.' };
+    }
+
+    await saveOrDownloadBlob(filename, pdfBlob);
+    return { success: true, message: `Saved ${filename}` };
+  } catch (err) {
+    console.error('Quotation PDF generation failed:', err);
+    return { success: false, message: 'Failed to export Quotation PDF. Use Print instead.' };
   }
 };
 

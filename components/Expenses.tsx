@@ -78,7 +78,7 @@ const Expenses: React.FC<ExpensesProps> = ({ data, updateData }) => {
 
   const exportToCSV = async () => {
     const rows = [
-      ['Expense Report - A M Food Processing'],
+      [`Expense Report - ${data.business?.name || 'AM'}`],
       ['Export Date', new Date().toLocaleString()],
       [''],
       ['Date', 'Category', 'Description', 'Total Amount', 'Paid', 'Balance', 'Method']
@@ -409,7 +409,7 @@ const Expenses: React.FC<ExpensesProps> = ({ data, updateData }) => {
               </tfoot>
            </table>
            <div className="mt-20 text-center text-[10px] font-bold text-gray-500 italic">
-              * This is a computer generated report from A M Food Processing Management Suite *
+              * This is a computer generated report from {data.business?.name || 'AM'} Management Suite *
            </div>
         </div>
       )}

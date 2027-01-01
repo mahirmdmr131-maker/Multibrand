@@ -6,6 +6,8 @@ import { IconAdd, IconPrint, IconSearch } from './Icons';
 import { printElement, printViaBluetoothThermal, printViaUSBDirectThermal, shareOrSaveInvoice, formatSaleAsText, formatSaleAsEscPosBytes } from '../utils/printer';
 import { BarcodeScanner, playScanBeep, playErrorBeep } from './BarcodeScanner';
 import { checkoutOnServer, queueSaleForCentralPrint } from '../services/apiService';
+import { useBrands } from '../src/context/BrandContext';
+import { UNIVERSAL_UNITS, getItemTypeMeta, shouldTrackStock } from '../utils/industryCatalog';
 
 interface SalesProps {
   data: AppData;
@@ -74,16 +76,48 @@ const Sales: React.FC<SalesProps> = ({
   // Mobile Android view tab: 'cart' | 'catalog' | 'payment'
   const [mobileTab, setMobileTab] = useState<MobileTab>('cart');
 
+  const { brands, getBrand, selectedBrandId } = useBrands();
   const [lastSavedSale, setLastSavedSale] = useState<Sale | null>(null);
+  const [lastCheckoutSales, setLastCheckoutSales] = useState<Sale[]>([]);
+  const [lastCheckoutGroupId, setLastCheckoutGroupId] = useState<string | null>(null);
+  const [showConsolidatedSummary, setShowConsolidatedSummary] = useState(false);
+  const [billingNotice, setBillingNotice] = useState<{ type: 'err' | 'ok'; text: string } | null>(null);
+  const [allowInsufficientStock, setAllowInsufficientStock] = useState<boolean>(
+    data.business?.allowInsufficientStockBilling !== false
+  );
+  const [separatePaymentPrompt, setSeparatePaymentPrompt] = useState<{
+    payload: any;
+    message: string;
+    brands: { id: string; name: string; legalEntity?: string; bankAccount?: string; upiId?: string }[];
+    perBrandMethods: Record<string, { method: string; reference: string }>;
+  } | null>(null);
   const [copiedUpi, setCopiedUpi] = useState(false);
   const [printSize, setPrintSize] = useState<PrintSize>('Thermal80');
   const [btStatus, setBtStatus] = useState<string | null>(null);
   const [showScanner, setShowScanner] = useState(false);
   const [lastScannedItem, setLastScannedItem] = useState<string | null>(null);
 
-  // Quick product search for POS fast catalog
-  const [posCatalogSearch, setPosCatalogSearch] = useState('');
-  const [posCategoryFilter, setPosCategoryFilter] = useState<'All' | 'FinishedGood' | 'RawMaterial'>('All');
+  // Product List Picker Dialog state
+  const [showProductPicker, setShowProductPicker] = useState(false);
+  const [pickerSearch, setPickerSearch] = useState('');
+  const [pickerGroupFilter, setPickerGroupFilter] = useState<'All' | 'goods' | 'service' | 'electronics' | 'medical' | 'raw'>('All');
+  const [pickerLazyLimit, setPickerLazyLimit] = useState(80);
+  const pickerSearchRef = useRef<HTMLInputElement>(null);
+
+  // Add Custom / Service Item form inside picker dialog
+  const [showCustomItemForm, setShowCustomItemForm] = useState(false);
+  const [customItemDraft, setCustomItemDraft] = useState({
+    name: '',
+    unit: data.business?.defaultUnit || 'pcs',
+    quantity: 1,
+    rate: 0,
+    gstPercent: 0,
+    serialOrBatch: '',
+    warrantyNote: ''
+  });
+
+  // Track which cart rows have expanded Serial / Batch / Warranty notes
+  const [expandedNoteRows, setExpandedNoteRows] = useState<Record<number, boolean>>({});
 
   // Customer Autocomplete / Selection
   const customerInputRef = useRef<HTMLInputElement>(null);
@@ -93,12 +127,6 @@ const Sales: React.FC<SalesProps> = ({
   const [customerLazyLimit, setCustomerLazyLimit] = useState(50);
   const [isNewCustomerModal, setIsNewCustomerModal] = useState(false);
   const [newCustomerForm, setNewCustomerForm] = useState({ name: '', phone: '', address: '', gst: '' });
-
-  // Inline row product picker (desktop)
-  const [activeProductIdx, setActiveProductIdx] = useState<number | null>(null);
-  const [productSearch, setProductSearch] = useState('');
-  const [isProductForced, setIsProductForced] = useState(false);
-  const [productLazyLimit, setProductLazyLimit] = useState(50);
 
   // Discount & Tender Calculation
   const [discountType, setDiscountType] = useState<'flat' | 'percent'>('flat');
@@ -125,7 +153,7 @@ const Sales: React.FC<SalesProps> = ({
       { method: 'UPI' as SplitTenderMethod, amount: 0, reference: '' }
     ] as PaymentSplitEntry[],
     tier: 'Retail' as PriceTier,
-    items: [{ productName: '', quantity: 1, unit: 'kg', rate: 0, gstPercent: 0 }] as Partial<SaleItem>[]
+    items: [] as Partial<SaleItem>[]
   });
 
   // Handle incoming props (Duplicate or Pre-selected Customer)
@@ -161,6 +189,10 @@ const Sales: React.FC<SalesProps> = ({
         ],
         tier: 'Retail',
         items: initialSaleToDuplicate.items.map(item => ({
+          productId: item.productId,
+          brandId: item.brandId,
+          hsnCode: item.hsnCode,
+          sku: item.sku,
           productName: item.productName,
           quantity: item.quantity,
           unit: item.unit,
@@ -189,11 +221,9 @@ const Sales: React.FC<SalesProps> = ({
         setShowScanner(prev => !prev);
       } else if (e.key === 'F4') {
         e.preventDefault();
-        // Add new item row
-        setFormData(prev => ({
-          ...prev,
-          items: [...prev.items, { productName: '', quantity: 1, unit: 'kg', rate: 0, gstPercent: 0 }]
-        }));
+        setShowProductPicker(true);
+      } else if (e.key === 'Escape') {
+        setShowProductPicker(false);
       } else if (e.key === 'F9' && !isInput) {
         e.preventDefault();
         // Toggle Price Tier
@@ -204,7 +234,16 @@ const Sales: React.FC<SalesProps> = ({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, []);
 
-  const UNITS = ['kg', 'gram', 'no.', 'pkt', 'box', 'ltr', 'ml', 'bag', 'tin', 'piece', 'bundle'];
+  // Auto-focus search input whenever the Product List Picker Dialog opens
+  useEffect(() => {
+    if (showProductPicker) {
+      setPickerLazyLimit(80);
+      const timer = setTimeout(() => pickerSearchRef.current?.focus(), 60);
+      return () => clearTimeout(timer);
+    }
+  }, [showProductPicker]);
+
+  const UNITS = UNIVERSAL_UNITS;
 
   const calculateItemTotal = (qty: number, rate: number, unit: string) => {
     const q = Number(qty) || 0;
@@ -263,6 +302,41 @@ const Sales: React.FC<SalesProps> = ({
     return formData.items.filter(i => i.productName && i.productName.trim() !== '').length;
   }, [formData.items]);
 
+  // Automatic Brand Detection & Grouping (employees never manually pick a brand)
+  const cartBrandGroups = useMemo(() => {
+    const map = new Map<string, { brandId: string; brandName: string; prefix: string; logo?: string; legalEntity?: string; gst?: string; itemsCount: number; subTotal: number; tax: number; total: number }>();
+    formData.items.forEach((it) => {
+      if (!it.productName || !it.productName.trim()) return;
+      const prod = (data.products || []).find((p) => p.id === (it as any).productId) ||
+        (data.products || []).find((p) => p.name.trim().toLowerCase() === it.productName!.trim().toLowerCase());
+      const bId = prod?.brandId || (it as any).brandId || 'amfp';
+      const brandObj = getBrand(bId) || brands.find((b) => b.id === bId);
+      const base = calculateItemTotal(Number(it.quantity || 0), Number(it.rate || 0), it.unit || 'kg');
+      const tax = (base * Number(it.gstPercent || 0)) / 100;
+      const existing = map.get(bId);
+      if (existing) {
+        existing.itemsCount += 1;
+        existing.subTotal += base;
+        existing.tax += tax;
+        existing.total += base + tax;
+      } else {
+        map.set(bId, {
+          brandId: bId,
+          brandName: brandObj?.name || (bId === 'amfp' ? (data.business?.name || 'Default Brand') : bId),
+          prefix: brandObj?.config?.prefix || 'INV',
+          logo: brandObj?.config?.logo,
+          legalEntity: brandObj?.config?.legalEntity,
+          gst: brandObj?.config?.gst,
+          itemsCount: 1,
+          subTotal: base,
+          tax,
+          total: base + tax,
+        });
+      }
+    });
+    return Array.from(map.values());
+  }, [formData.items, data.products, brands, getBrand, data.business?.name]);
+
   // Today's Real-time Sales Metrics (Productive Snapshot)
   const todayStats = useMemo(() => {
     const todayStr = new Date().toISOString().split('T')[0];
@@ -281,22 +355,43 @@ const Sales: React.FC<SalesProps> = ({
     };
   }, [data.sales]);
 
-  // Filtered Fast Catalog Products for Quick POS Click-to-Add
-  const quickCatalogProducts = useMemo(() => {
-    let prods = [...data.products];
-    if (posCategoryFilter !== 'All') {
-      prods = prods.filter(p => p.productType === posCategoryFilter);
+  // Filtered Products for Product List Picker Dialog
+  const pickerProducts = useMemo(() => {
+    let prods = [...data.products].filter(p => p.isActive !== false && !p.isArchived);
+    if (pickerGroupFilter !== 'All') {
+      prods = prods.filter(p => getItemTypeMeta(p.productType).group === pickerGroupFilter);
     }
-    if (posCatalogSearch.trim()) {
-      const q = posCatalogSearch.toLowerCase();
-      prods = prods.filter(p =>
-        p.name.toLowerCase().includes(q) ||
-        (p.code && p.code.toLowerCase().includes(q)) ||
-        (p.barcodeNumber && p.barcodeNumber.includes(q))
-      );
+    if (pickerSearch.trim()) {
+      const q = pickerSearch.trim().toLowerCase();
+      prods = prods.filter(p => {
+        const bName = (getBrand(p.brandId || 'amfp')?.name || '').toLowerCase();
+        return (
+          p.name.toLowerCase().includes(q) ||
+          (p.code && p.code.toLowerCase().includes(q)) ||
+          (p.sku && p.sku.toLowerCase().includes(q)) ||
+          (p.partNumber && p.partNumber.toLowerCase().includes(q)) ||
+          (p.category && p.category.toLowerCase().includes(q)) ||
+          (p.hsnCode && p.hsnCode.toLowerCase().includes(q)) ||
+          (p.manufacturer && p.manufacturer.toLowerCase().includes(q)) ||
+          (p.barcodeNumber && p.barcodeNumber.toLowerCase().includes(q)) ||
+          bName.includes(q)
+        );
+      });
     }
-    return prods.slice(0, 40);
-  }, [data.products, posCategoryFilter, posCatalogSearch]);
+    prods.sort((a, b) => a.name.localeCompare(b.name));
+    return prods;
+  }, [data.products, pickerGroupFilter, pickerSearch, getBrand]);
+
+  // Quick lookup of quantities currently in cart by productId
+  const cartQtyByProductId = useMemo(() => {
+    const map = new Map<string, number>();
+    formData.items.forEach(item => {
+      if (item.productId) {
+        map.set(item.productId, (map.get(item.productId) || 0) + (Number(item.quantity) || 0));
+      }
+    });
+    return map;
+  }, [formData.items]);
 
   // Autocomplete Customers
   const filteredCustomers = useMemo(() => {
@@ -308,17 +403,6 @@ const Sales: React.FC<SalesProps> = ({
       (c.phone && c.phone.includes(customerSearch))
     ).slice(0, customerLazyLimit);
   }, [data.customers, customerSearch, isCustomerForced, customerLazyLimit]);
-
-  // Autocomplete Products in row
-  const filteredProducts = useMemo(() => {
-    const list = [...data.products].sort((a, b) => a.name.localeCompare(b.name));
-    if (isProductForced) return list.slice(0, productLazyLimit);
-    if (!productSearch) return list.slice(0, 8);
-    return list.filter(p =>
-      p.name.toLowerCase().includes(productSearch.toLowerCase()) ||
-      (p.code && p.code.toLowerCase().includes(productSearch.toLowerCase()))
-    ).slice(0, productLazyLimit);
-  }, [data.products, productSearch, isProductForced, productLazyLimit]);
 
   // Filtered History
   const filteredHistory = useMemo(() => {
@@ -388,60 +472,121 @@ const Sales: React.FC<SalesProps> = ({
         { method: 'UPI', amount: 0, reference: '' }
       ],
       tier: 'Retail',
-      items: [{ productName: '', quantity: 1, unit: 'kg', rate: 0, gstPercent: 0 }]
+      items: []
     });
     setCustomerSearch('');
     setDiscountValue(0);
     setCashTendered('');
     setCustomerLazyLimit(50);
+    setExpandedNoteRows({});
     setMobileTab('cart');
   };
 
-  // Add Product to Cart from Quick Catalog (with audio feedback)
+  // Add Product to Cart from Product List Picker / Scanner (with audio feedback)
   const addProductToCart = (prod: Product) => {
-    const rate = formData.tier === 'Wholesale' ? (prod.wholesaleRate || prod.defaultRate) : prod.defaultRate;
-    const currentItems = [...formData.items];
+    setFormData(prev => {
+      const rate = prev.tier === 'Wholesale' ? (prod.wholesaleRate || prod.defaultRate) : prod.defaultRate;
+      const currentItems = [...prev.items];
+      const existingIdx = currentItems.findIndex(i => i.productId === prod.id);
 
-    const existingIdx = currentItems.findIndex(
-      i => i.productId === prod.id
-    );
-
-    if (existingIdx >= 0) {
-      currentItems[existingIdx].quantity = (Number(currentItems[existingIdx].quantity) || 0) + 1;
-    } else {
-      const lastItem = currentItems[currentItems.length - 1];
-      if (lastItem && !lastItem.productName && (lastItem.rate === 0 || !lastItem.rate)) {
-        currentItems[currentItems.length - 1] = {
-          productId: prod.id,
-          productName: prod.name,
-          quantity: 1,
-          unit: prod.unit || 'kg',
-          rate,
-          gstPercent: prod.gstPercent || 0
+      if (existingIdx >= 0) {
+        currentItems[existingIdx] = {
+          ...currentItems[existingIdx],
+          quantity: Math.round(((Number(currentItems[existingIdx].quantity) || 0) + 1) * 100) / 100
         };
       } else {
         currentItems.push({
           productId: prod.id,
+          brandId: prod.brandId,
           productName: prod.name,
           quantity: 1,
-          unit: prod.unit || 'kg',
+          unit: prod.unit || 'pcs',
           rate,
-          gstPercent: prod.gstPercent || 0
+          gstPercent: prod.gstPercent || 0,
+          hsnCode: prod.hsnCode,
+          sku: prod.sku || prod.code,
+          serialOrBatch: prod.serialNumber || prod.batchNumber,
+          warrantyNote: prod.warrantyPeriod,
+          isServiceOrAdhoc: !shouldTrackStock(prod)
         });
       }
-    }
 
-    setFormData(prev => ({ ...prev, items: currentItems }));
+      return { ...prev, items: currentItems };
+    });
+    playScanBeep();
+  };
+
+  // Decrement Product in Cart from Product List Picker (removes when qty hits 0)
+  const decrementProductInCart = (productId: string) => {
+    setFormData(prev => {
+      const idx = prev.items.findIndex(i => i.productId === productId);
+      if (idx < 0) return prev;
+      const nextQty = Math.round(((Number(prev.items[idx].quantity) || 0) - 1) * 100) / 100;
+      if (nextQty <= 0) {
+        return { ...prev, items: prev.items.filter((_, i) => i !== idx) };
+      }
+      const nextItems = [...prev.items];
+      nextItems[idx] = { ...nextItems[idx], quantity: nextQty };
+      return { ...prev, items: nextItems };
+    });
+  };
+
+  // Add Custom / Service / Unlisted Item directly from Product List Picker
+  const handleAddCustomItemToCart = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmedName = customItemDraft.name.trim();
+    if (!trimmedName) return;
+    const qty = Number(customItemDraft.quantity) || 1;
+    const rate = Math.max(0, Number(customItemDraft.rate) || 0);
+    const gstPercent = Math.max(0, Number(customItemDraft.gstPercent) || 0);
+    setFormData(prev => ({
+      ...prev,
+      items: [
+        ...prev.items,
+        {
+          brandId: selectedBrandId !== 'all' ? selectedBrandId : (brands[0]?.id || 'amfp'),
+          productName: trimmedName,
+          quantity: qty > 0 ? qty : 1,
+          unit: customItemDraft.unit || data.business?.defaultUnit || 'service',
+          rate,
+          gstPercent,
+          serialOrBatch: customItemDraft.serialOrBatch.trim() || undefined,
+          warrantyNote: customItemDraft.warrantyNote.trim() || undefined,
+          isServiceOrAdhoc: true
+        }
+      ]
+    }));
+    setCustomItemDraft({
+      name: '',
+      unit: customItemDraft.unit || data.business?.defaultUnit || 'service',
+      quantity: 1,
+      rate: 0,
+      gstPercent: 0,
+      serialOrBatch: '',
+      warrantyNote: ''
+    });
+    setShowCustomItemForm(false);
     playScanBeep();
   };
 
   // Touch Stepper for Quick Quantity (+ / -)
   const updateItemQuantity = (index: number, delta: number) => {
-    const currentItems = [...formData.items];
-    const currentQty = Number(currentItems[index].quantity) || 0;
-    const newQty = Math.max(0.1, Math.round((currentQty + delta) * 100) / 100);
-    currentItems[index].quantity = newQty;
-    setFormData(prev => ({ ...prev, items: currentItems }));
+    setFormData(prev => {
+      const currentItems = [...prev.items];
+      if (!currentItems[index]) return prev;
+      const currentQty = Number(currentItems[index].quantity) || 0;
+      const newQty = Math.max(0.1, Math.round((currentQty + delta) * 100) / 100);
+      currentItems[index] = { ...currentItems[index], quantity: newQty };
+      return { ...prev, items: currentItems };
+    });
+  };
+
+  const removeCartItem = (index: number) => {
+    setFormData(prev => ({
+      ...prev,
+      items: prev.items.filter((_, i) => i !== index)
+    }));
+    setExpandedNoteRows({});
   };
 
   const selectCustomer = (c: Customer) => {
@@ -454,23 +599,6 @@ const Sales: React.FC<SalesProps> = ({
     setCustomerSearch(c.name);
     setShowCustomerList(false);
     setIsCustomerForced(false);
-  };
-
-  const selectProductInRow = (p: Product, index: number) => {
-    const newItems = [...formData.items];
-    const rate = formData.tier === 'Wholesale' ? (p.wholesaleRate || p.defaultRate) : p.defaultRate;
-    newItems[index] = {
-      ...newItems[index],
-      productId: p.id,
-      productName: p.name,
-      unit: p.unit || 'kg',
-      rate,
-      gstPercent: p.gstPercent || 0
-    };
-    setFormData(prev => ({ ...prev, items: newItems }));
-    setActiveProductIdx(null);
-    setIsProductForced(false);
-    setProductSearch('');
   };
 
   const handleQuickAddCustomer = (e: React.FormEvent) => {
@@ -497,33 +625,6 @@ const Sales: React.FC<SalesProps> = ({
     setNewCustomerForm({ name: '', phone: '', address: '', gst: '' });
   };
 
-  // Direct update of product name in row
-  const handleProductNameChange = (val: string, index: number) => {
-    setProductSearch(val);
-    setActiveProductIdx(index);
-    setIsProductForced(false);
-
-    const it = [...formData.items];
-    const matchingProd = data.products.find(p => p.name.trim().toLowerCase() === val.trim().toLowerCase());
-    if (matchingProd) {
-      const rate = formData.tier === 'Wholesale' ? (matchingProd.wholesaleRate || matchingProd.defaultRate) : matchingProd.defaultRate;
-      it[index] = {
-        ...it[index],
-        productId: matchingProd.id,
-        productName: matchingProd.name,
-        unit: matchingProd.unit || it[index].unit || 'kg',
-        rate: it[index].rate && it[index].rate > 0 ? it[index].rate : rate,
-        gstPercent: matchingProd.gstPercent || 0
-      };
-    } else {
-      it[index] = {
-        ...it[index],
-        productName: val
-      };
-    }
-    setFormData(prev => ({ ...prev, items: it }));
-  };
-
   // CHECK & GENERATE BILL LOGIC
   const checkoutBusy = useRef(false);
   const pendingCheckout = useRef({ sig: '', id: '' });
@@ -531,22 +632,13 @@ const Sales: React.FC<SalesProps> = ({
     if(checkoutBusy.current) return;
     if (e) e.preventDefault();
 
-    // If a product search text is currently typed in active row, ensure it's flushed to formData
-    let currentItems = [...formData.items];
-    if (activeProductIdx !== null && activeProductIdx < currentItems.length && productSearch.trim()) {
-      if (!currentItems[activeProductIdx].productName || currentItems[activeProductIdx].productName !== productSearch.trim()) {
-        currentItems[activeProductIdx] = {
-          ...currentItems[activeProductIdx],
-          productName: productSearch.trim()
-        };
-      }
-    }
+    const currentItems = [...formData.items];
 
     // 1. Validate at least one valid item
     const validItems = currentItems.filter(i => i.productName && i.productName.trim() !== '');
     if (validItems.length === 0) {
       playErrorBeep();
-      alert('Please add at least one item to generate the bill.');
+      setBillingNotice({ type: 'err', text: 'Please add at least one item to generate the bill.' });
       setMobileTab('cart');
       return;
     }
@@ -555,15 +647,16 @@ const Sales: React.FC<SalesProps> = ({
     for (const it of validItems) {
       if ((Number(it.quantity) || 0) <= 0) {
         playErrorBeep();
-        alert(`Please enter a valid positive quantity for "${it.productName}".`);
+        setBillingNotice({ type: 'err', text: `Please enter a valid positive quantity for "${it.productName}".` });
         return;
       }
       if ((Number(it.rate) || 0) < 0) {
         playErrorBeep();
-        alert(`Rate cannot be negative for "${it.productName}".`);
+        setBillingNotice({ type: 'err', text: `Rate cannot be negative for "${it.productName}".` });
         return;
       }
     }
+    setBillingNotice(null);
 
     let totalSubTotal = 0;
     let totalTaxAmount = 0;
@@ -578,14 +671,20 @@ const Sales: React.FC<SalesProps> = ({
 
       return {
         id: crypto.randomUUID(),
-        productId: (item as any).productId,
+        productId: item.productId,
+        brandId: item.brandId || (selectedBrandId && selectedBrandId !== 'all' ? selectedBrandId : undefined),
         productName: item.productName?.trim() || 'Item',
         quantity: Number(item.quantity) || 0,
-        unit: item.unit || 'kg',
+        unit: item.unit || 'pcs',
         rate: Number(item.rate) || 0,
         total: baseTotal + taxAmount,
         gstPercent,
-        taxAmount
+        taxAmount,
+        hsnCode: item.hsnCode,
+        sku: item.sku,
+        serialOrBatch: item.serialOrBatch?.trim() || undefined,
+        warrantyNote: item.warrantyNote?.trim() || undefined,
+        isServiceOrAdhoc: !item.productId || item.isServiceOrAdhoc
       };
     });
 
@@ -693,18 +792,98 @@ const Sales: React.FC<SalesProps> = ({
     };
 
     checkoutBusy.current = true;
+    const defaultBrandForAdhoc =
+      (selectedBrandId && selectedBrandId !== 'all' ? selectedBrandId : brands[0]?.id) || undefined;
+    const payload = {
+      ...newSale,
+      id: pendingCheckout.current.id,
+      brandId: defaultBrandForAdhoc,
+      allowInsufficientStock,
+    };
     try {
       // A retry of the same bill keeps its ID, so the server cannot bill it twice.
-      const sig = JSON.stringify([validItems.map(i => [i.productName, i.quantity, i.unit, i.rate]), newSale.customerId, newSale.totalAmount, finalSplitPayments, finalPaymentMethod]);
+      const sig = JSON.stringify([validItems.map(i => [i.productName, i.quantity, i.unit, i.rate]), newSale.customerId, newSale.totalAmount, finalSplitPayments, finalPaymentMethod, allowInsufficientStock]);
       if (pendingCheckout.current.sig !== sig) pendingCheckout.current = { sig, id: newSale.id };
-      const result = await checkoutOnServer({ ...newSale, id: pendingCheckout.current.id });
+      payload.id = pendingCheckout.current.id;
+      const result = await checkoutOnServer(payload);
       pendingCheckout.current = { sig: '', id: '' };
+      updateData(prev => {
+        const next: any = { ...prev };
+        for (const key of ['sales', 'products', 'customers']) {
+          const rows = result[key] || [];
+          next[key] = [...rows, ...(prev as any)[key].filter((r: any) => !rows.some((x: any) => x.id === r.id))];
+        }
+        next._serverCheckout = true;
+        return next;
+      });
+      playBillSuccessChime();
+      setLastCheckoutSales(result.sales || []);
+      setLastCheckoutGroupId(result.checkoutId || null);
+      setLastSavedSale(result.sales[0]);
+      if (result.sales.length > 1) {
+        setBillingNotice({
+          type: 'ok',
+          text: `Created ${result.sales.length} separate brand invoices under checkout group ${result.checkoutId || ''}.${result.hasStockShortage ? ' (Billed with insufficient stock — update inventory later.)' : ''}`,
+        });
+      } else if (result.hasStockShortage) {
+        setBillingNotice({
+          type: 'ok',
+          text: `Invoice ${result.sales[0]?.invoiceNumber || ''} generated with insufficient stock. Deficit recorded in Inventory for later update.`,
+        });
+      }
+    } catch (err: any) {
+      if (err?.code === 'SEPARATE_PAYMENT_REQUIRED' && Array.isArray(err.brands)) {
+        const defaults: Record<string, { method: string; reference: string }> = {};
+        err.brands.forEach((b: any) => {
+          defaults[b.id] = { method: finalPaymentMethod === 'Split' ? 'Cash' : finalPaymentMethod, reference: '' };
+        });
+        setSeparatePaymentPrompt({
+          payload,
+          message: err.message,
+          brands: err.brands,
+          perBrandMethods: defaults,
+        });
+        return;
+      }
+      setBillingNotice({ type: 'err', text: err?.message || 'Checkout failed' });
+      return;
+    } finally {
+      checkoutBusy.current = false;
+    }
+    resetForm();
+  };
+
+  const handleConfirmSeparatePayments = async () => {
+    if (!separatePaymentPrompt || checkoutBusy.current) return;
+    checkoutBusy.current = true;
+    try {
+      const perBrandPayments: Record<string, { method: string; reference?: string }> = {};
+      for (const b of separatePaymentPrompt.brands) {
+        const entry = separatePaymentPrompt.perBrandMethods[b.id];
+        perBrandPayments[b.id] = {
+          method: entry?.method || 'Cash',
+          reference: entry?.reference || undefined,
+        };
+      }
+      const result = await checkoutOnServer({
+        ...separatePaymentPrompt.payload,
+        allowSeparatePayments: true,
+        perBrandPayments,
+      });
+      pendingCheckout.current = { sig: '', id: '' };
+      setSeparatePaymentPrompt(null);
       updateData(prev => { const next:any={...prev}; for(const key of ['sales','products','customers']) {const rows=result[key];next[key]=[...rows,...(prev as any)[key].filter((r:any)=>!rows.some((x:any)=>x.id===r.id))];} next._serverCheckout=true;return next; });
       playBillSuccessChime();
+      setLastCheckoutSales(result.sales || []);
+      setLastCheckoutGroupId(result.checkoutId || null);
       setLastSavedSale(result.sales[0]);
-      if(result.sales.length>1) alert('Created '+result.sales.length+' brand invoices. Open Invoices to view or print each.');
-    } catch(err:any){alert(err.message);return;} finally {checkoutBusy.current=false;}
-    resetForm();
+      setBillingNotice({ type: 'ok', text: `Created ${result.sales.length} separate brand invoices with independent payment allocations.` });
+      resetForm();
+    } catch (err: any) {
+      setBillingNotice({ type: 'err', text: err?.message || 'Separate payment checkout failed' });
+    } finally {
+      checkoutBusy.current = false;
+    }
   };
 
   const handleCentralQueuePrint = async () => {
@@ -738,9 +917,13 @@ const Sales: React.FC<SalesProps> = ({
       setBtStatus(`Delegating print job to Central LAN Server for ${ip}:${port}...`);
       try {
         const serverIp = localStorage.getItem('am_server_ip') || window.location.origin;
+        const token = localStorage.getItem('am_auth_token');
         const res = await fetch(`${serverIp}/api/print`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
           body: JSON.stringify({ ip, port: parseInt(port), data: base64Data })
         });
         if (res && res.ok) {
@@ -768,11 +951,11 @@ const Sales: React.FC<SalesProps> = ({
     }
   };
 
-  const handleLazyScroll = (e: React.UIEvent<HTMLDivElement>, type: 'customer' | 'product') => {
+  const handleLazyScroll = (e: React.UIEvent<HTMLDivElement>, type: 'customer' | 'picker') => {
     const { scrollTop, scrollHeight, clientHeight } = e.currentTarget;
-    if (scrollHeight - scrollTop <= clientHeight + 50) {
+    if (scrollHeight - scrollTop <= clientHeight + 60) {
       if (type === 'customer') setCustomerLazyLimit(prev => prev + 50);
-      else setProductLazyLimit(prev => prev + 50);
+      else setPickerLazyLimit(prev => prev + 60);
     }
   };
 
@@ -940,14 +1123,13 @@ const Sales: React.FC<SalesProps> = ({
 
             <button
               type="button"
-              onClick={() => setMobileTab('catalog')}
-              className={`py-2 px-1 rounded-xl text-xs font-black uppercase tracking-wider flex items-center justify-center gap-1 transition-all ${
-                mobileTab === 'catalog'
-                  ? 'bg-indigo-600 text-white shadow-xs'
-                  : 'text-slate-600 hover:bg-slate-100'
-              }`}
+              onClick={() => {
+                setShowCustomItemForm(false);
+                setShowProductPicker(true);
+              }}
+              className="py-2 px-1 rounded-xl text-xs font-black uppercase tracking-wider flex items-center justify-center gap-1 transition-all bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100"
             >
-              <span>⚡ Catalog</span>
+              <span>+ Select</span>
             </button>
 
             <button
@@ -1084,17 +1266,93 @@ const Sales: React.FC<SalesProps> = ({
                   </div>
                 </div>
 
-                {/* Price Tier & Quick Cart Toolbar */}
-                <div className="px-3.5 py-2.5 bg-slate-100/80 border-b border-slate-200/80 flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <span className="text-[10px] font-black uppercase text-slate-500 tracking-wider">Tier:</span>
+                {/* Automatic Brand Identity Banner */}
+                {cartBrandGroups.length > 0 && (
+                  <div className={`px-3.5 py-2.5 border-b border-slate-200/80 ${cartBrandGroups.length > 1 ? 'bg-amber-50/70' : 'bg-indigo-50/60'}`}>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        {cartBrandGroups.map((g) => (
+                          <div key={g.brandId} className="inline-flex items-center gap-2 bg-white border border-slate-200 rounded-xl px-2.5 py-1 shadow-2xs">
+                            {g.logo ? (
+                              <img src={g.logo} alt={g.brandName} className="w-5 h-5 rounded object-contain bg-white" />
+                            ) : (
+                              <span className="w-5 h-5 rounded bg-indigo-100 text-indigo-700 text-[9px] font-black flex items-center justify-center">
+                                {g.prefix.slice(0, 2)}
+                              </span>
+                            )}
+                            <div className="leading-tight">
+                              <span className="text-[11px] font-black text-slate-800 block">{g.brandName}</span>
+                              <span className="text-[9px] font-bold text-slate-500">
+                                {g.itemsCount} item{g.itemsCount !== 1 ? 's' : ''} • ₹{g.total.toFixed(2)} {g.gst ? `• ${g.gst}` : ''}
+                              </span>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                      <span className={`text-[10px] font-black uppercase px-2 py-0.5 rounded-lg ${cartBrandGroups.length > 1 ? 'bg-amber-200 text-amber-900' : 'bg-indigo-100 text-indigo-800'}`}>
+                        {cartBrandGroups.length > 1 ? `${cartBrandGroups.length} Brand Invoices Auto-Split` : 'Auto Brand Identity'}
+                      </span>
+                    </div>
+                  </div>
+                )}
+
+                {billingNotice && (
+                  <div
+                    role={billingNotice.type === 'err' ? 'alert' : 'status'}
+                    className={`mx-3.5 mt-3 px-3.5 py-2.5 rounded-xl border text-xs font-bold flex items-center justify-between ${
+                      billingNotice.type === 'err'
+                        ? 'bg-rose-50 border-rose-200 text-rose-700'
+                        : 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                    }`}
+                  >
+                    <span>{billingNotice.text}</span>
+                    <button type="button" onClick={() => setBillingNotice(null)} className="ml-2 opacity-70 hover:opacity-100">✕</button>
+                  </div>
+                )}
+
+                {/* Select Products & Price Tier Toolbar */}
+                <div className="px-3.5 py-3 bg-slate-100/80 border-b border-slate-200/80 flex flex-wrap items-center justify-between gap-2.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowCustomItemForm(false);
+                        setShowProductPicker(true);
+                      }}
+                      className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-black uppercase tracking-wider flex items-center gap-2 shadow-sm active:scale-95 transition-all"
+                      title="Open Product List Dialog (F4)"
+                    >
+                      <IconSearch className="w-4 h-4" />
+                      <span>Select Products</span>
+                      {validCartItemsCount > 0 && (
+                        <span className="px-1.5 py-0.5 rounded-full bg-white/20 text-[10px] font-black leading-none">
+                          {validCartItemsCount}
+                        </span>
+                      )}
+                      <span className="hidden sm:inline text-[9px] font-bold opacity-75 ml-0.5">F4</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowCustomItemForm(true);
+                        setShowProductPicker(true);
+                      }}
+                      className="px-3 py-2 bg-white hover:bg-sky-50 border border-slate-200 text-sky-700 rounded-xl text-[11px] font-black uppercase tracking-wider transition-colors"
+                      title="Add a service, repair charge, labour, or custom item"
+                    >
+                      + Custom / Service
+                    </button>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
                     <div className="flex bg-white p-0.5 rounded-lg border border-slate-200">
                       {(['Retail', 'Wholesale'] as PriceTier[]).map(t => (
                         <button
                           key={t}
                           type="button"
                           onClick={() => setFormData({ ...formData, tier: t })}
-                          className={`px-3 py-1 rounded-md text-[10px] font-black uppercase transition-all ${
+                          className={`px-2.5 py-1 rounded-md text-[10px] font-black uppercase transition-all ${
                             formData.tier === t
                               ? 'bg-indigo-600 text-white shadow-2xs'
                               : 'text-slate-500 hover:text-slate-800'
@@ -1104,314 +1362,358 @@ const Sales: React.FC<SalesProps> = ({
                         </button>
                       ))}
                     </div>
-                  </div>
 
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setFormData(prev => ({
-                          ...prev,
-                          items: [...prev.items, { productName: '', quantity: 1, unit: 'kg', rate: 0, gstPercent: 0 }]
-                        }));
-                      }}
-                      className="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-xs font-black uppercase tracking-wider flex items-center gap-1.5 shadow-sm active:scale-95 transition-all"
+                    <label
+                      className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-[10px] font-bold text-slate-600 cursor-pointer"
+                      title="Allow generating bills even when stock is 0, insufficient, or not yet entered in inventory"
                     >
-                      <svg className="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2.5}>
-                        <path strokeLinecap="round" strokeLinejoin="round" d="M12 4v16m8-8H4" />
-                      </svg>
-                      <span>+ Add to Cart</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={resetForm}
-                      className="px-2.5 py-1.5 bg-white hover:bg-rose-50 border border-slate-200 text-rose-600 rounded-lg text-xs font-black uppercase tracking-wider shadow-2xs transition-colors"
-                    >
-                      Clear Cart
-                    </button>
+                      <input
+                        type="checkbox"
+                        checked={allowInsufficientStock}
+                        onChange={(e) => setAllowInsufficientStock(e.target.checked)}
+                      />
+                      <span>Low/0 Stock OK</span>
+                    </label>
+
+                    {formData.items.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={resetForm}
+                        className="px-2.5 py-1 bg-white hover:bg-rose-50 border border-slate-200 text-rose-600 rounded-lg text-[10px] font-black uppercase tracking-wider transition-colors"
+                      >
+                        Clear
+                      </button>
+                    )}
                   </div>
                 </div>
 
-                {/* Items List (Mobile-Optimized Cards & Desktop Table) */}
-                <div className="p-3 sm:p-4 space-y-3 max-h-[420px] overflow-y-auto">
-                  {/* Desktop Table Header */}
-                  <div className="hidden sm:grid grid-cols-12 gap-2 px-3 mb-1 text-[9px] font-black text-slate-400 uppercase tracking-wider">
-                    <div className="col-span-5">Product Description</div>
-                    <div className="col-span-2">Unit</div>
-                    <div className="col-span-2 text-center">Quantity</div>
-                    <div className="col-span-2 text-right">Rate (₹)</div>
-                    <div className="col-span-1 text-right">Total</div>
-                  </div>
+                {/* Simplified Cart Items List */}
+                <div className="p-3 sm:p-4 space-y-2.5 max-h-[460px] overflow-y-auto">
+                  {formData.items.length === 0 ? (
+                    <div className="py-12 px-4 text-center rounded-2xl border-2 border-dashed border-slate-200 bg-slate-50/60">
+                      <div className="w-12 h-12 mx-auto mb-3 rounded-2xl bg-indigo-50 text-indigo-600 flex items-center justify-center">
+                        <svg className="w-6 h-6" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                          <path strokeLinecap="round" strokeLinejoin="round" d="M3 3h2l.4 2M7 13h10l4-8H5.4M7 13L5.4 5M7 13l-2.293 2.293c-.63.63-.184 1.707.707 1.707H17m0 0a2 2 0 100 4 2 2 0 000-4zm-8 2a2 2 0 11-4 0 2 2 0 014 0z" />
+                        </svg>
+                      </div>
+                      <p className="text-sm font-black text-slate-800">No products in cart yet</p>
+                      <p className="text-xs text-slate-500 mt-1 mb-4">
+                        Tap <span className="font-bold text-slate-700">Select Products</span> to pick items from your list and add them directly to this bill.
+                      </p>
+                      <div className="flex flex-wrap items-center justify-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowCustomItemForm(false);
+                            setShowProductPicker(true);
+                          }}
+                          className="px-5 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-black uppercase tracking-wider shadow-sm active:scale-95 transition-all inline-flex items-center gap-1.5"
+                        >
+                          <IconSearch className="w-3.5 h-3.5" />
+                          <span>Select Products</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowCustomItemForm(true);
+                            setShowProductPicker(true);
+                          }}
+                          className="px-4 py-2.5 bg-white hover:bg-sky-50 text-sky-700 border border-slate-200 rounded-xl text-xs font-black uppercase tracking-wider transition-colors"
+                        >
+                          + Custom / Service
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <>
+                      {/* Desktop Column Labels */}
+                      <div className="hidden sm:grid grid-cols-12 gap-2 px-3 text-[9px] font-black text-slate-400 uppercase tracking-wider">
+                        <div className="col-span-4">Item</div>
+                        <div className="col-span-2">Unit</div>
+                        <div className="col-span-2 text-center">Qty</div>
+                        <div className="col-span-2 text-right">Rate (₹)</div>
+                        <div className="col-span-2 text-right">Total</div>
+                      </div>
 
-                  {formData.items.map((item, index) => {
-                    const itemTotal = calculateItemTotal(Number(item.quantity), Number(item.rate), item.unit || 'kg');
-                    return (
-                      <div
-                        key={index}
-                        className="bg-slate-50 hover:bg-indigo-50/30 p-3 sm:p-2 rounded-xl border border-slate-200/80 transition-colors relative group"
-                      >
-                        {/* ANDROID MOBILE CARD VIEW (Under sm breakpoint) */}
-                        <div className="block sm:hidden space-y-2.5">
-                          {/* Row 1: Product Search & Delete */}
-                          <div className="flex items-center gap-2">
-                            <div className="flex-1 relative">
-                              <input
-                                type="text"
-                                placeholder="Tap to select product..."
-                                required
-                                className="w-full px-3 py-2 border border-slate-200 rounded-lg font-bold text-xs uppercase text-slate-800 bg-white"
-                                value={activeProductIdx === index ? productSearch : (item.productName || '')}
-                                onChange={e => handleProductNameChange(e.target.value, index)}
-                                onFocus={() => {
-                                  setProductSearch(item.productName || '');
-                                  setActiveProductIdx(index);
-                                }}
-                              />
+                      {formData.items.map((item, index) => {
+                        const itemTotal = calculateItemTotal(Number(item.quantity), Number(item.rate), item.unit || 'pcs');
+                        const matchedProd = item.productId
+                          ? data.products.find(p => p.id === item.productId)
+                          : item.productName?.trim()
+                          ? data.products.find(p => p.name.trim().toLowerCase() === item.productName!.trim().toLowerCase())
+                          : undefined;
+                        const tracksStock = matchedProd ? shouldTrackStock(matchedProd) : false;
+                        const availStock = Number(matchedProd?.currentStock ?? 0);
+                        const reqQty = Number(item.quantity || 0);
+                        const isShortStock = Boolean(matchedProd && tracksStock && reqQty > availStock);
+                        const isUnlistedOrService = Boolean(item.productName?.trim() && (!matchedProd || !tracksStock));
+                        const itemBrand = getBrand(matchedProd?.brandId || item.brandId || 'amfp');
+                        const hasNoteValue = Boolean(item.serialOrBatch || item.warrantyNote);
+                        const showNoteFields = Boolean(expandedNoteRows[index] || hasNoteValue);
 
-                              {activeProductIdx === index && (
-                                <div
-                                  className="absolute z-[110] left-0 right-0 mt-1 bg-white border border-slate-200 rounded-xl shadow-2xl max-h-48 overflow-y-auto"
-                                  onScroll={e => handleLazyScroll(e, 'product')}
-                                >
-                                  {filteredProducts.map(p => (
-                                    <button
-                                      key={p.id}
-                                      type="button"
-                                      onClick={() => selectProductInRow(p, index)}
-                                      className="w-full text-left px-3 py-2.5 hover:bg-indigo-50 border-b border-slate-50 flex justify-between items-center"
-                                    >
-                                      <div>
-                                        <p className="font-black text-slate-800 uppercase text-xs">{p.name}</p>
-                                        {p.code && <p className="text-[10px] text-slate-400 font-semibold">SKU: {p.code}</p>}
-                                      </div>
-                                      <span className="text-xs font-black text-indigo-600">
-                                        ₹{formData.tier === 'Wholesale' ? (p.wholesaleRate || p.defaultRate) : p.defaultRate}
+                        return (
+                          <div
+                            key={`${item.productId || 'custom'}-${index}`}
+                            className="bg-slate-50 hover:bg-indigo-50/30 p-3 rounded-xl border border-slate-200/80 transition-colors"
+                          >
+                            {/* MOBILE CARD */}
+                            <div className="block sm:hidden space-y-2.5">
+                              <div className="flex items-start justify-between gap-2">
+                                <div className="min-w-0">
+                                  <p className="font-black text-slate-900 uppercase text-xs leading-snug break-words">
+                                    {item.productName}
+                                  </p>
+                                  <div className="flex flex-wrap items-center gap-1.5 mt-1">
+                                    {brands.length > 1 && itemBrand && (
+                                      <span className="px-1.5 py-0.5 rounded bg-white border border-slate-200 text-[9px] font-bold text-slate-600">
+                                        {itemBrand.name}
                                       </span>
-                                    </button>
-                                  ))}
+                                    )}
+                                    {isShortStock && (
+                                      <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-200 text-[9px] font-bold">
+                                        Avail: {availStock} • Short
+                                      </span>
+                                    )}
+                                    {isUnlistedOrService && (
+                                      <span className="px-1.5 py-0.5 rounded bg-sky-50 text-sky-700 border border-sky-200 text-[9px] font-bold">
+                                        {!matchedProd ? 'Custom' : getItemTypeMeta(matchedProd.productType).shortLabel}
+                                      </span>
+                                    )}
+                                  </div>
                                 </div>
-                              )}
-                            </div>
+                                <button
+                                  type="button"
+                                  onClick={() => removeCartItem(index)}
+                                  className="w-8 h-8 flex items-center justify-center text-rose-500 hover:bg-rose-50 rounded-lg border border-rose-100 shrink-0 font-bold text-xs"
+                                  title="Remove item"
+                                >
+                                  ✕
+                                </button>
+                              </div>
 
-                            {formData.items.length > 1 && (
-                              <button
-                                type="button"
-                                onClick={() => setFormData({ ...formData, items: formData.items.filter((_, i) => i !== index) })}
-                                className="w-9 h-9 flex items-center justify-center text-rose-500 hover:bg-rose-50 rounded-lg border border-rose-100 shrink-0 font-bold"
-                                title="Remove item"
-                              >
-                                ✕
-                              </button>
-                            )}
-                          </div>
-
-                          {/* Row 2: Touch Stepper [-] Qty [+], Unit, Rate, Total */}
-                          <div className="grid grid-cols-12 gap-2 items-center">
-                            {/* Quantity Stepper (6 cols) */}
-                            <div className="col-span-6 flex items-center border border-slate-200 rounded-lg bg-white overflow-hidden">
-                              <button
-                                type="button"
-                                onClick={() => updateItemQuantity(index, -1)}
-                                className="w-8 h-9 bg-slate-100 text-slate-700 font-black text-sm flex items-center justify-center active:bg-slate-200 shrink-0"
-                              >
-                                -
-                              </button>
-                              <input
-                                type="number"
-                                inputMode="decimal"
-                                step="any"
-                                min="0.001"
-                                required
-                                className="flex-1 w-full text-center font-black text-xs text-slate-900 outline-none"
-                                value={item.quantity || ''}
-                                onChange={e => {
-                                  const it = [...formData.items];
-                                  it[index].quantity = Number(e.target.value);
-                                  setFormData({ ...formData, items: it });
-                                }}
-                              />
-                              <button
-                                type="button"
-                                onClick={() => updateItemQuantity(index, 1)}
-                                className="w-8 h-9 bg-slate-100 text-slate-700 font-black text-sm flex items-center justify-center active:bg-slate-200 shrink-0"
-                              >
-                                +
-                              </button>
-                            </div>
-
-                            {/* Unit (3 cols) */}
-                            <div className="col-span-3">
-                              <select
-                                className="w-full h-9 px-1 border border-slate-200 rounded-lg font-bold bg-white text-xs uppercase outline-none"
-                                value={item.unit}
-                                onChange={e => {
-                                  const it = [...formData.items];
-                                  it[index].unit = e.target.value;
-                                  setFormData({ ...formData, items: it });
-                                }}
-                              >
-                                {UNITS.map(u => (
-                                  <option key={u} value={u}>{u}</option>
-                                ))}
-                              </select>
-                            </div>
-
-                            {/* Rate (3 cols) */}
-                            <div className="col-span-3">
-                              <input
-                                type="number"
-                                inputMode="decimal"
-                                step="any"
-                                min="0"
-                                required
-                                placeholder="Rate"
-                                className="w-full h-9 px-2 border border-slate-200 rounded-lg font-bold bg-white text-xs outline-none text-right"
-                                value={item.rate || ''}
-                                onChange={e => {
-                                  const it = [...formData.items];
-                                  it[index].rate = Number(e.target.value);
-                                  setFormData({ ...formData, items: it });
-                                }}
-                              />
-                            </div>
-                          </div>
-
-                          {/* Row 3: Subtotal for line item */}
-                          <div className="flex justify-between items-center pt-1 border-t border-slate-200/50">
-                            <span className="text-[10px] font-black uppercase text-slate-400">Line Subtotal:</span>
-                            <span className="font-black text-indigo-700 text-xs">₹{itemTotal.toLocaleString()}</span>
-                          </div>
-                        </div>
-
-                        {/* DESKTOP ROW VIEW (sm and above) */}
-                        <div className="hidden sm:grid grid-cols-12 gap-2 items-center">
-                          {/* Product Name Input with Search Dropdown */}
-                          <div className="col-span-5 relative">
-                            <div className="flex border border-slate-200 rounded-lg overflow-hidden bg-white focus-within:ring-2 focus-within:ring-indigo-400">
-                              <input
-                                type="text"
-                                placeholder="Search product..."
-                                required
-                                className="flex-1 px-2.5 py-1.5 outline-none font-bold text-xs uppercase text-slate-800"
-                                value={activeProductIdx === index ? productSearch : (item.productName || '')}
-                                onChange={e => handleProductNameChange(e.target.value, index)}
-                                onFocus={() => {
-                                  setProductSearch(item.productName || '');
-                                  setActiveProductIdx(index);
-                                }}
-                              />
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setActiveProductIdx(activeProductIdx === index ? null : index);
-                                  setIsProductForced(true);
-                                }}
-                                className="px-1.5 text-slate-400 hover:text-slate-700 bg-slate-50 border-l border-slate-200"
-                              >
-                                <svg className="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M19 9l-7 7-7-7" />
-                                </svg>
-                              </button>
-                            </div>
-
-                            {activeProductIdx === index && (
-                              <div
-                                className="absolute z-[110] left-0 right-0 mt-1 bg-white border border-slate-200 rounded-xl shadow-2xl max-h-48 overflow-y-auto"
-                                onScroll={e => handleLazyScroll(e, 'product')}
-                              >
-                                {filteredProducts.map(p => (
+                              <div className="grid grid-cols-12 gap-2 items-center">
+                                <div className="col-span-5 flex items-center border border-slate-200 rounded-lg bg-white overflow-hidden">
                                   <button
-                                    key={p.id}
                                     type="button"
-                                    onClick={() => selectProductInRow(p, index)}
-                                    className="w-full text-left px-3 py-2 hover:bg-indigo-50 border-b border-slate-50 flex justify-between items-center"
+                                    onClick={() => updateItemQuantity(index, -1)}
+                                    className="w-8 h-9 bg-slate-100 text-slate-700 font-black text-sm flex items-center justify-center active:bg-slate-200 shrink-0"
                                   >
-                                    <div>
-                                      <p className="font-black text-slate-800 uppercase text-[11px]">{p.name}</p>
-                                      {p.code && <p className="text-[9px] text-slate-400 font-semibold">SKU: {p.code}</p>}
-                                    </div>
-                                    <span className="text-[10px] font-black text-indigo-600">
-                                      ₹{formData.tier === 'Wholesale' ? (p.wholesaleRate || p.defaultRate) : p.defaultRate}
-                                    </span>
+                                    −
                                   </button>
-                                ))}
+                                  <input
+                                    type="number"
+                                    inputMode="decimal"
+                                    step="any"
+                                    min="0.001"
+                                    className="flex-1 w-full text-center font-black text-xs text-slate-900 outline-none"
+                                    value={item.quantity || ''}
+                                    onChange={e => {
+                                      const it = [...formData.items];
+                                      it[index] = { ...it[index], quantity: Number(e.target.value) };
+                                      setFormData({ ...formData, items: it });
+                                    }}
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() => updateItemQuantity(index, 1)}
+                                    className="w-8 h-9 bg-slate-100 text-slate-700 font-black text-sm flex items-center justify-center active:bg-slate-200 shrink-0"
+                                  >
+                                    +
+                                  </button>
+                                </div>
+
+                                <div className="col-span-3">
+                                  <select
+                                    className="w-full h-9 px-1 border border-slate-200 rounded-lg font-bold bg-white text-xs uppercase outline-none"
+                                    value={item.unit}
+                                    onChange={e => {
+                                      const it = [...formData.items];
+                                      it[index] = { ...it[index], unit: e.target.value };
+                                      setFormData({ ...formData, items: it });
+                                    }}
+                                  >
+                                    {UNITS.map(u => (
+                                      <option key={u} value={u}>{u}</option>
+                                    ))}
+                                  </select>
+                                </div>
+
+                                <div className="col-span-4">
+                                  <input
+                                    type="number"
+                                    inputMode="decimal"
+                                    step="any"
+                                    min="0"
+                                    placeholder="Rate"
+                                    className="w-full h-9 px-2 border border-slate-200 rounded-lg font-bold bg-white text-xs outline-none text-right"
+                                    value={item.rate ?? ''}
+                                    onChange={e => {
+                                      const it = [...formData.items];
+                                      it[index] = { ...it[index], rate: Number(e.target.value) };
+                                      setFormData({ ...formData, items: it });
+                                    }}
+                                  />
+                                </div>
+                              </div>
+
+                              <div className="flex justify-between items-center pt-1 border-t border-slate-200/60">
+                                <button
+                                  type="button"
+                                  onClick={() => setExpandedNoteRows(prev => ({ ...prev, [index]: !prev[index] }))}
+                                  className="text-[10px] font-bold text-indigo-600 hover:text-indigo-800"
+                                >
+                                  {showNoteFields ? 'Hide Note' : '+ Note (S/N, Warranty)'}
+                                </button>
+                                <span className="font-black text-indigo-700 text-xs">₹{itemTotal.toLocaleString()}</span>
+                              </div>
+                            </div>
+
+                            {/* DESKTOP ROW */}
+                            <div className="hidden sm:grid grid-cols-12 gap-2 items-center">
+                              <div className="col-span-4 min-w-0 pr-1">
+                                <p className="font-black text-slate-900 uppercase text-xs truncate" title={item.productName}>
+                                  {item.productName}
+                                </p>
+                                <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
+                                  {brands.length > 1 && itemBrand && (
+                                    <span className="px-1.5 py-0.5 rounded bg-white border border-slate-200 text-[9px] font-bold text-slate-600">
+                                      {itemBrand.name}
+                                    </span>
+                                  )}
+                                  {item.gstPercent ? (
+                                    <span className="text-[9px] font-bold text-slate-400">GST {item.gstPercent}%</span>
+                                  ) : null}
+                                  {isShortStock && (
+                                    <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-200 text-[9px] font-bold">
+                                      Avail: {availStock} • Short: {Number((reqQty - Math.max(0, availStock)).toFixed(2))}
+                                    </span>
+                                  )}
+                                  {isUnlistedOrService && (
+                                    <span className="px-1.5 py-0.5 rounded bg-sky-50 text-sky-700 border border-sky-200 text-[9px] font-bold">
+                                      {!matchedProd ? 'Custom / Unlisted' : getItemTypeMeta(matchedProd.productType).shortLabel}
+                                    </span>
+                                  )}
+                                  {!hasNoteValue && (
+                                    <button
+                                      type="button"
+                                      onClick={() => setExpandedNoteRows(prev => ({ ...prev, [index]: !prev[index] }))}
+                                      className="text-[9px] font-bold text-indigo-600 hover:underline"
+                                    >
+                                      {showNoteFields ? 'Hide Note' : '+ Note'}
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+
+                              <div className="col-span-2">
+                                <select
+                                  className="w-full px-2 py-1.5 border border-slate-200 rounded-lg font-bold bg-white text-xs uppercase outline-none focus:ring-1 focus:ring-indigo-500"
+                                  value={item.unit}
+                                  onChange={e => {
+                                    const it = [...formData.items];
+                                    it[index] = { ...it[index], unit: e.target.value };
+                                    setFormData({ ...formData, items: it });
+                                  }}
+                                >
+                                  {UNITS.map(u => (
+                                    <option key={u} value={u}>{u}</option>
+                                  ))}
+                                </select>
+                              </div>
+
+                              <div className="col-span-2 flex items-center border border-slate-200 rounded-lg bg-white overflow-hidden">
+                                <button
+                                  type="button"
+                                  onClick={() => updateItemQuantity(index, -1)}
+                                  className="w-6 h-8 bg-slate-100 hover:bg-slate-200 text-slate-700 font-black text-xs flex items-center justify-center shrink-0"
+                                >
+                                  −
+                                </button>
+                                <input
+                                  type="number"
+                                  inputMode="decimal"
+                                  step="any"
+                                  min="0.001"
+                                  className="w-full min-w-0 px-1 py-1.5 font-black text-xs outline-none text-center"
+                                  value={item.quantity || ''}
+                                  onChange={e => {
+                                    const it = [...formData.items];
+                                    it[index] = { ...it[index], quantity: Number(e.target.value) };
+                                    setFormData({ ...formData, items: it });
+                                  }}
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => updateItemQuantity(index, 1)}
+                                  className="w-6 h-8 bg-slate-100 hover:bg-slate-200 text-slate-700 font-black text-xs flex items-center justify-center shrink-0"
+                                >
+                                  +
+                                </button>
+                              </div>
+
+                              <div className="col-span-2">
+                                <input
+                                  type="number"
+                                  inputMode="decimal"
+                                  step="any"
+                                  min="0"
+                                  className="w-full px-2 py-1.5 border border-slate-200 rounded-lg font-bold bg-white text-xs outline-none focus:ring-1 focus:ring-indigo-500 text-right"
+                                  value={item.rate ?? ''}
+                                  onChange={e => {
+                                    const it = [...formData.items];
+                                    it[index] = { ...it[index], rate: Number(e.target.value) };
+                                    setFormData({ ...formData, items: it });
+                                  }}
+                                />
+                              </div>
+
+                              <div className="col-span-2 flex items-center justify-end gap-1.5">
+                                <span className="font-black text-indigo-700 text-xs">
+                                  ₹{itemTotal.toLocaleString()}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => removeCartItem(index)}
+                                  className="w-6 h-6 flex items-center justify-center text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-md transition-colors"
+                                  title="Remove item"
+                                >
+                                  ✕
+                                </button>
+                              </div>
+                            </div>
+
+                            {/* Optional expandable Serial / Batch / Vehicle No. & Warranty row */}
+                            {showNoteFields && (
+                              <div className="mt-2 pt-2 border-t border-slate-200/60 flex flex-wrap items-center gap-2 text-[10px]">
+                                <input
+                                  type="text"
+                                  placeholder="Serial / Batch / Vehicle No."
+                                  value={item.serialOrBatch || ''}
+                                  onChange={e => {
+                                    const it = [...formData.items];
+                                    it[index] = { ...it[index], serialOrBatch: e.target.value };
+                                    setFormData({ ...formData, items: it });
+                                  }}
+                                  className="px-2.5 py-1 bg-white border border-slate-200 rounded-lg text-[11px] font-medium flex-1 min-w-[160px] outline-none focus:ring-1 focus:ring-indigo-400"
+                                />
+                                <input
+                                  type="text"
+                                  placeholder="Warranty / Note"
+                                  value={item.warrantyNote || ''}
+                                  onChange={e => {
+                                    const it = [...formData.items];
+                                    it[index] = { ...it[index], warrantyNote: e.target.value };
+                                    setFormData({ ...formData, items: it });
+                                  }}
+                                  className="px-2.5 py-1 bg-white border border-slate-200 rounded-lg text-[11px] font-medium w-40 outline-none focus:ring-1 focus:ring-indigo-400"
+                                />
                               </div>
                             )}
                           </div>
-
-                          {/* Unit Selector */}
-                          <div className="col-span-2">
-                            <select
-                              className="w-full px-2 py-1.5 border border-slate-200 rounded-lg font-bold bg-white text-xs uppercase outline-none focus:ring-1 focus:ring-indigo-500"
-                              value={item.unit}
-                              onChange={e => {
-                                const it = [...formData.items];
-                                it[index].unit = e.target.value;
-                                setFormData({ ...formData, items: it });
-                              }}
-                            >
-                              {UNITS.map(u => (
-                                <option key={u} value={u}>{u}</option>
-                              ))}
-                            </select>
-                          </div>
-
-                          {/* Quantity with Touch Stepper */}
-                          <div className="col-span-2 flex items-center border border-slate-200 rounded-lg bg-white overflow-hidden">
-                            <input
-                              type="number"
-                              inputMode="decimal"
-                              step="any"
-                              min="0.001"
-                              required
-                              className="w-full px-1.5 py-1.5 font-bold text-xs outline-none text-center"
-                              value={item.quantity || ''}
-                              onChange={e => {
-                                const it = [...formData.items];
-                                it[index].quantity = Number(e.target.value);
-                                setFormData({ ...formData, items: it });
-                              }}
-                            />
-                          </div>
-
-                          {/* Rate */}
-                          <div className="col-span-2">
-                            <input
-                              type="number"
-                              inputMode="decimal"
-                              step="any"
-                              min="0"
-                              required
-                              className="w-full px-2 py-1.5 border border-slate-200 rounded-lg font-bold bg-white text-xs outline-none focus:ring-1 focus:ring-indigo-500 text-right"
-                              value={item.rate || ''}
-                              onChange={e => {
-                                const it = [...formData.items];
-                                it[index].rate = Number(e.target.value);
-                                setFormData({ ...formData, items: it });
-                              }}
-                            />
-                          </div>
-
-                          {/* Total & Remove */}
-                          <div className="col-span-1 flex items-center justify-end gap-1">
-                            <span className="font-black text-indigo-700 text-xs">
-                              ₹{itemTotal.toLocaleString()}
-                            </span>
-                            {formData.items.length > 1 && (
-                              <button
-                                type="button"
-                                onClick={() => setFormData({ ...formData, items: formData.items.filter((_, i) => i !== index) })}
-                                className="p-1 text-slate-400 hover:text-rose-600 rounded"
-                                title="Remove item"
-                              >
-                                ✕
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  })}
+                        );
+                      })}
+                    </>
+                  )}
                 </div>
 
                 {/* Bottom Summary & Generate Action (Desktop & Mobile view) */}
@@ -1441,18 +1743,14 @@ const Sales: React.FC<SalesProps> = ({
                     <button
                       type="button"
                       onClick={() => {
-                        setFormData(prev => ({
-                          ...prev,
-                          items: [...prev.items, { productName: '', quantity: 1, unit: 'kg', rate: 0, gstPercent: 0 }]
-                        }));
+                        setShowCustomItemForm(false);
+                        setShowProductPicker(true);
                       }}
                       className="px-4 py-3 bg-slate-800 hover:bg-slate-700 text-indigo-300 hover:text-white font-black rounded-xl border border-slate-700 transition-all active:scale-95 uppercase text-xs tracking-wider flex items-center justify-center gap-1.5"
-                      title="Add another item row to the bill"
+                      title="Open Product List Dialog (F4)"
                     >
-                      <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2.5}>
-                        <path strokeLinecap="round" strokeLinejoin="round" d="M12 4v16m8-8H4" />
-                      </svg>
-                      <span>+ Add Item</span>
+                      <IconAdd className="w-4 h-4" />
+                      <span>Select Products</span>
                     </button>
                     <button
                       type="button"
@@ -1466,8 +1764,8 @@ const Sales: React.FC<SalesProps> = ({
               </div>
             </div>
 
-            {/* RIGHT PANE: Payment Tender, Instant Discounts & Fast Catalog Grid */}
-            <div className={`space-y-4 ${mobileTab === 'payment' || mobileTab === 'catalog' ? 'block' : 'hidden lg:block'} lg:col-span-5`}>
+            {/* RIGHT PANE: Payment Tender & Instant Discounts */}
+            <div className={`space-y-4 ${mobileTab === 'payment' ? 'block' : 'hidden lg:block'} lg:col-span-5`}>
               
               {/* Payment & Settlement Panel */}
               <div className={`${mobileTab === 'payment' || mobileTab === 'cart' ? 'block' : 'hidden lg:block'} bg-white rounded-2xl border border-slate-200/80 shadow-xs p-4 space-y-4`}>
@@ -1779,7 +2077,7 @@ const Sales: React.FC<SalesProps> = ({
                     
                     if (upiAmount <= 0) return null;
 
-                    const upiString = `upi://pay?pa=${encodeURIComponent((lastSavedSale?.businessSnapshot || data.business).upiId)}&pn=${encodeURIComponent((lastSavedSale?.businessSnapshot || data.business).name || 'A M Food Processing')}&am=${upiAmount}&cu=INR&tn=${encodeURIComponent('POS Bill')}`;
+                    const upiString = `upi://pay?pa=${encodeURIComponent((lastSavedSale?.businessSnapshot || data.business)?.upiId || '')}&pn=${encodeURIComponent((lastSavedSale?.businessSnapshot || data.business)?.name || 'AM')}&am=${upiAmount}&cu=INR&tn=${encodeURIComponent('POS Bill')}`;
 
                     return (
                       <div className="p-3 bg-gradient-to-br from-indigo-900 to-indigo-950 text-white rounded-2xl border border-indigo-800 shadow-md space-y-2.5 animate-in fade-in duration-200">
@@ -1806,7 +2104,7 @@ const Sales: React.FC<SalesProps> = ({
                               Customer can scan this directly to pay ₹{upiAmount.toLocaleString()}
                             </p>
                             <div className="text-[9px] font-mono text-indigo-300 truncate bg-black/30 px-1.5 py-0.5 rounded">
-                              {(lastSavedSale?.businessSnapshot || data.business).upiId}
+                              {(lastSavedSale?.businessSnapshot || data.business)?.upiId}
                             </div>
                             <div className="flex items-center gap-1 pt-0.5">
                               <button
@@ -1895,75 +2193,6 @@ const Sales: React.FC<SalesProps> = ({
                 </div>
               </div>
 
-              {/* Quick Touch Catalog Grid (Fast Touch-To-Add Products for Android & Desktop) */}
-              <div className={`${mobileTab === 'catalog' || mobileTab === 'cart' ? 'block' : 'hidden lg:block'} bg-white rounded-2xl border border-slate-200/80 shadow-xs p-3.5 sm:p-4 space-y-3`}>
-                <div className="flex justify-between items-center">
-                  <h3 className="text-xs font-black uppercase text-slate-900 tracking-wider flex items-center gap-1.5">
-                    <span>⚡ Quick Touch Catalog</span>
-                  </h3>
-                  <div className="flex bg-slate-100 p-0.5 rounded-lg border border-slate-200">
-                    {(['All', 'FinishedGood', 'RawMaterial'] as const).map(cat => (
-                      <button
-                        key={cat}
-                        type="button"
-                        onClick={() => setPosCategoryFilter(cat)}
-                        className={`px-2 py-0.5 rounded text-[9px] font-black uppercase ${
-                          posCategoryFilter === cat ? 'bg-white text-indigo-600 shadow-2xs' : 'text-slate-400'
-                        }`}
-                      >
-                        {cat === 'FinishedGood' ? 'Finished' : cat === 'RawMaterial' ? 'Raw' : 'All'}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                {/* Filter / Search catalog */}
-                <div className="relative">
-                  <input
-                    type="text"
-                    placeholder="Search product to tap-add..."
-                    className="w-full px-3 py-2 border border-slate-200 rounded-xl font-bold text-xs bg-slate-50 outline-none focus:bg-white focus:ring-1 focus:ring-indigo-500"
-                    value={posCatalogSearch}
-                    onChange={e => setPosCatalogSearch(e.target.value)}
-                  />
-                </div>
-
-                {/* Grid of Product Touch Chips */}
-                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 max-h-64 overflow-y-auto pr-1">
-                  {quickCatalogProducts.map(p => {
-                    const rate = formData.tier === 'Wholesale' ? (p.wholesaleRate || p.defaultRate) : p.defaultRate;
-                    return (
-                      <button
-                        key={p.id}
-                        type="button"
-                        onClick={() => addProductToCart(p)}
-                        className="p-2.5 bg-slate-50 hover:bg-indigo-50/80 active:bg-indigo-100 border border-slate-200/80 hover:border-indigo-300 rounded-xl text-left transition-all active:scale-95 flex flex-col justify-between group shadow-2xs"
-                      >
-                        <div className="min-w-0">
-                          <p className="font-black text-slate-800 uppercase text-[11px] truncate group-hover:text-indigo-700">
-                            {p.name}
-                          </p>
-                          <p className="text-[9px] text-slate-400 font-semibold truncate">
-                            {p.unit} {p.currentStock !== undefined ? `• Stock: ${p.currentStock}` : ''}
-                          </p>
-                        </div>
-                        <div className="mt-2 flex justify-between items-center">
-                          <span className="text-[11px] font-black text-indigo-600">₹{rate}</span>
-                          <span className="text-[9px] font-black text-indigo-600 bg-white px-2 py-0.5 rounded-md border border-indigo-200 group-hover:bg-indigo-600 group-hover:text-white transition-colors">
-                            + Add
-                          </span>
-                        </div>
-                      </button>
-                    );
-                  })}
-                  {quickCatalogProducts.length === 0 && (
-                    <div className="col-span-2 sm:col-span-3 py-6 text-center text-slate-400 font-bold text-xs uppercase tracking-wider">
-                      No matching items in catalog
-                    </div>
-                  )}
-                </div>
-              </div>
-
             </div>
           </div>
 
@@ -1982,16 +2211,13 @@ const Sales: React.FC<SalesProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  setFormData(prev => ({
-                    ...prev,
-                    items: [...prev.items, { productName: '', quantity: 1, unit: 'kg', rate: 0, gstPercent: 0 }]
-                  }));
-                  setMobileTab('cart');
+                  setShowCustomItemForm(false);
+                  setShowProductPicker(true);
                 }}
-                className="px-2.5 py-2.5 bg-slate-800 hover:bg-slate-700 text-indigo-300 font-black rounded-xl text-xs uppercase tracking-wider flex items-center gap-1"
-                title="Add Cart Line"
+                className="px-3 py-2.5 bg-indigo-600 hover:bg-indigo-500 text-white font-black rounded-xl text-xs uppercase tracking-wider flex items-center gap-1"
+                title="Select Products"
               >
-                <span>+ Item</span>
+                <span>+ Select</span>
               </button>
               {mobileTab !== 'payment' && (
                 <button
@@ -2226,7 +2452,7 @@ const Sales: React.FC<SalesProps> = ({
               setLastScannedItem(`${foundProduct.name}`);
             } else {
               playErrorBeep();
-              alert(`Product with barcode "${code}" not found in catalog.`);
+              setBillingNotice({ type: 'err', text: `Product with barcode "${code}" not found in catalog.` });
             }
           }}
           onClose={() => {
@@ -2246,8 +2472,42 @@ const Sales: React.FC<SalesProps> = ({
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={3} d="M5 13l4 4L19 7" />
                 </svg>
               </div>
-              <h3 className="text-white font-black uppercase text-base tracking-widest">BILL GENERATED</h3>
+              <h3 className="text-white font-black uppercase text-base tracking-widest">
+                {lastCheckoutSales.length > 1 ? `${lastCheckoutSales.length} BRAND INVOICES` : 'BILL GENERATED'}
+              </h3>
               <p className="text-slate-400 text-xs font-bold mt-0.5">{lastSavedSale.invoiceNumber} • ₹{lastSavedSale.totalAmount.toLocaleString()}</p>
+              {lastCheckoutSales.length > 1 && (
+                <div className="mt-3 space-y-1.5 text-left">
+                  <p className="text-[9px] font-black text-amber-300 uppercase tracking-wider">Switch Invoice / Summary</p>
+                  <div className="flex flex-wrap gap-1">
+                    {lastCheckoutSales.map((s) => (
+                      <button
+                        key={s.id}
+                        type="button"
+                        onClick={() => { setShowConsolidatedSummary(false); setLastSavedSale(s); }}
+                        className={`px-2 py-1 rounded-lg text-[10px] font-bold border ${
+                          !showConsolidatedSummary && lastSavedSale.id === s.id
+                            ? 'bg-indigo-600 border-indigo-400 text-white'
+                            : 'bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-700'
+                        }`}
+                      >
+                        {s.invoiceNumber}
+                      </button>
+                    ))}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowConsolidatedSummary((v) => !v)}
+                    className={`w-full py-1.5 rounded-lg text-[10px] font-black uppercase border ${
+                      showConsolidatedSummary
+                        ? 'bg-amber-500 border-amber-400 text-slate-950'
+                        : 'bg-slate-800 border-amber-500/40 text-amber-300 hover:bg-slate-700'
+                    }`}
+                  >
+                    {showConsolidatedSummary ? 'Viewing Payment Summary' : 'Consolidated Payment Summary'}
+                  </button>
+                </div>
+              )}
             </div>
 
             <div className="space-y-4">
@@ -2373,6 +2633,56 @@ const Sales: React.FC<SalesProps> = ({
 
           {/* Printable Invoice Element */}
           <div className="flex-1 bg-slate-950 overflow-auto p-4 md:p-12 flex flex-col items-center min-h-[400px] md:min-h-0 touch-pan-x touch-pan-y print:static print:block print:p-0 print:bg-white print:overflow-visible">
+            {showConsolidatedSummary && lastCheckoutSales.length > 1 && (
+              <div id="consolidated-summary-print" className="bg-white text-black w-full max-w-xl p-8 rounded-2xl shadow-2xl mb-6 border-2 border-black">
+                <div className="text-center border-b-2 border-black pb-3 mb-4">
+                  <div className="inline-block px-3 py-1 bg-black text-white text-xs font-black uppercase tracking-widest mb-2">
+                    NOT A TAX INVOICE
+                  </div>
+                  <h2 className="text-xl font-black uppercase">Consolidated Payment Summary</h2>
+                  {lastCheckoutGroupId && <p className="text-xs font-mono">Checkout Group: {lastCheckoutGroupId}</p>}
+                  <p className="text-xs">Customer: {lastSavedSale.customerName} • Date: {formatDate(lastSavedSale.date)}</p>
+                </div>
+                <table className="w-full text-xs border-collapse mb-4">
+                  <thead>
+                    <tr className="border-y border-black">
+                      <th className="py-1.5 text-left">Brand</th>
+                      <th className="py-1.5 text-left">Invoice #</th>
+                      <th className="py-1.5 text-left">Payment</th>
+                      <th className="py-1.5 text-right">Amount</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {lastCheckoutSales.map((s) => (
+                      <tr key={s.id} className="border-b border-gray-200">
+                        <td className="py-1.5 font-bold">{s.businessSnapshot?.name || s.brandId || 'Brand'}</td>
+                        <td className="py-1.5 font-mono">{s.invoiceNumber}</td>
+                        <td className="py-1.5">{s.paymentMethod}</td>
+                        <td className="py-1.5 text-right font-bold">₹{Number(s.totalAmount || 0).toFixed(2)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                  <tfoot>
+                    <tr className="border-t-2 border-black font-black text-sm">
+                      <td colSpan={3} className="py-2 text-right">Combined Payment Total:</td>
+                      <td className="py-2 text-right">₹{lastCheckoutSales.reduce((acc, s) => acc + Number(s.totalAmount || 0), 0).toFixed(2)}</td>
+                    </tr>
+                  </tfoot>
+                </table>
+                <p className="text-[10px] text-center text-gray-600 mb-3">
+                  This summary is for payment reference only and is NOT A TAX INVOICE. Individual brand tax invoices govern GST and statutory compliance.
+                </p>
+                <div className="no-print flex justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => printElement('consolidated-summary-print', 'Consolidated Payment Summary')}
+                    className="px-4 py-2 bg-black text-white rounded-xl text-xs font-bold"
+                  >
+                    Print Payment Summary
+                  </button>
+                </div>
+              </div>
+            )}
             <div
               id="print-engine"
               className="bg-white shadow-2xl transition-all duration-300 print:shadow-none print:m-0 print:static shrink-0 max-w-full"
@@ -2384,7 +2694,7 @@ const Sales: React.FC<SalesProps> = ({
                 fontFamily: isThermal ? 'monospace' : 'inherit',
                 color: 'black',
                 boxSizing: 'border-box',
-                overflow: 'hidden',
+                overflow: 'visible',
                 wordBreak: 'break-word'
               }}
             >
@@ -2407,7 +2717,7 @@ const Sales: React.FC<SalesProps> = ({
                     } else if (lastSavedSale.paymentMethod === 'Pending' && lastSavedSale.amountPaid !== undefined) {
                       upiTargetAmt = Math.max(0, lastSavedSale.totalAmount - lastSavedSale.amountPaid);
                     }
-                    const upiUrl = `upi://pay?pa=${encodeURIComponent((lastSavedSale?.businessSnapshot || data.business).upiId)}&pn=${encodeURIComponent((lastSavedSale?.businessSnapshot || data.business).name || '')}&am=${upiTargetAmt}&tr=${encodeURIComponent(lastSavedSale.invoiceNumber)}&cu=INR&tn=${encodeURIComponent('Bill #' + lastSavedSale.invoiceNumber)}`;
+                    const upiUrl = `upi://pay?pa=${encodeURIComponent((lastSavedSale?.businessSnapshot || data.business)?.upiId || '')}&pn=${encodeURIComponent((lastSavedSale?.businessSnapshot || data.business)?.name || '')}&am=${upiTargetAmt}&tr=${encodeURIComponent(lastSavedSale.invoiceNumber)}&cu=INR&tn=${encodeURIComponent('Bill #' + lastSavedSale.invoiceNumber)}`;
 
                     return (
                       <div
@@ -2424,7 +2734,7 @@ const Sales: React.FC<SalesProps> = ({
                           level="M"
                         />
                         {template.showUpiIdText && (
-                          <span className="text-[0.55em] font-black mt-1 uppercase text-black">{(lastSavedSale?.businessSnapshot || data.business).upiId}</span>
+                          <span className="text-[0.55em] font-black mt-1 uppercase text-black">{(lastSavedSale?.businessSnapshot || data.business)?.upiId}</span>
                         )}
                       </div>
                     );
@@ -2434,7 +2744,7 @@ const Sales: React.FC<SalesProps> = ({
                 <div className="text-center mb-4">
                   {((template?.applyToPrinting ? template.showLogo : true) && (lastSavedSale?.businessSnapshot || data.business)?.logo) && (
                     <img
-                      src={(lastSavedSale?.businessSnapshot || data.business).logo}
+                      src={(lastSavedSale?.businessSnapshot || data.business)?.logo}
                       alt="Logo"
                       className="mx-auto mb-2 object-contain opacity-90 mix-blend-multiply"
                       style={{ width: template?.applyToPrinting ? `${template.logoSize * scalingFactor}px` : '60px' }}
@@ -2443,18 +2753,28 @@ const Sales: React.FC<SalesProps> = ({
                   <h1 className="font-black uppercase tracking-tighter" style={{ fontSize: '1.6em', color: template?.applyToPrinting ? template.brandColor : '#000' }}>
                     {(lastSavedSale?.businessSnapshot || data.business)?.name}
                   </h1>
+                  {(lastSavedSale?.businessSnapshot as any)?.legalEntity && (lastSavedSale?.businessSnapshot as any)?.legalEntity !== (lastSavedSale?.businessSnapshot || data.business)?.name && (
+                    <p className="font-bold opacity-60" style={{ fontSize: '0.58em' }}>
+                      {(lastSavedSale?.businessSnapshot as any).legalEntity}
+                    </p>
+                  )}
                   <p className="font-bold opacity-75 uppercase tracking-widest" style={{ fontSize: '0.65em' }}>
                     {(lastSavedSale?.businessSnapshot || data.business)?.tagline}
                   </p>
                   <div className="mt-1 font-medium" style={{ fontSize: '0.6em' }}>
                     <p>{(lastSavedSale?.businessSnapshot || data.business)?.address}</p>
-                    <p>Ph: {(lastSavedSale?.businessSnapshot || data.business)?.phone}</p>
+                    <p>
+                      {(lastSavedSale?.businessSnapshot || data.business)?.phone ? `Ph: ${(lastSavedSale?.businessSnapshot || data.business)?.phone}` : ''}
+                      {(lastSavedSale?.businessSnapshot as any)?.email ? ` | ${(lastSavedSale?.businessSnapshot as any).email}` : ''}
+                      {(lastSavedSale?.businessSnapshot || data.business)?.gst ? ` | GSTIN: ${(lastSavedSale?.businessSnapshot || data.business)?.gst}` : ''}
+                      {(lastSavedSale?.businessSnapshot as any)?.fssai ? ` | FSSAI: ${(lastSavedSale?.businessSnapshot as any).fssai}` : ''}
+                    </p>
                   </div>
                   <h2
                     className="mt-3 font-black uppercase tracking-[0.2em] py-1 text-white text-center"
                     style={{ backgroundColor: template?.applyToPrinting ? template.brandColor : '#000', fontSize: '0.75em' }}
                   >
-                    Sale Invoice
+                    {(lastSavedSale?.businessSnapshot || data.business)?.gst ? 'Tax Invoice' : 'Sale Invoice'}
                   </h2>
                 </div>
 
@@ -2462,10 +2782,11 @@ const Sales: React.FC<SalesProps> = ({
                   <div className="text-left flex-1">
                     <p className="opacity-40">Client</p>
                     <p className="text-base tracking-tight leading-tight">{lastSavedSale.customerName}</p>
+                    {lastSavedSale.customerContact && <p className="opacity-60 text-[0.85em] font-bold">Ph: {lastSavedSale.customerContact}</p>}
                   </div>
                   <div className="text-right flex-1 flex flex-col items-end">
                     <p className="opacity-40">Ref</p>
-                    <p>#{lastSavedSale.invoiceNumber.split('-')[1] || lastSavedSale.invoiceNumber}</p>
+                    <p>#{lastSavedSale.invoiceNumber}</p>
                     <p>{formatDate(lastSavedSale.date)}</p>
 
                     {/* HEADER RIGHT UPI QR */}
@@ -2478,7 +2799,7 @@ const Sales: React.FC<SalesProps> = ({
                         } else if (lastSavedSale.paymentMethod === 'Pending' && lastSavedSale.amountPaid !== undefined) {
                           upiTargetAmt = Math.max(0, lastSavedSale.totalAmount - lastSavedSale.amountPaid);
                         }
-                        const upiUrl = `upi://pay?pa=${encodeURIComponent((lastSavedSale?.businessSnapshot || data.business).upiId)}&pn=${encodeURIComponent((lastSavedSale?.businessSnapshot || data.business).name || '')}&am=${upiTargetAmt}&tr=${encodeURIComponent(lastSavedSale.invoiceNumber)}&cu=INR&tn=${encodeURIComponent('Bill #' + lastSavedSale.invoiceNumber)}`;
+                        const upiUrl = `upi://pay?pa=${encodeURIComponent((lastSavedSale?.businessSnapshot || data.business)?.upiId || '')}&pn=${encodeURIComponent((lastSavedSale?.businessSnapshot || data.business)?.name || '')}&am=${upiTargetAmt}&tr=${encodeURIComponent(lastSavedSale.invoiceNumber)}&cu=INR&tn=${encodeURIComponent('Bill #' + lastSavedSale.invoiceNumber)}`;
 
                         return (
                           <div className="mt-2 inline-flex flex-col items-center justify-center p-1.5 bg-slate-50 border border-slate-200 rounded-xl">
@@ -2489,7 +2810,7 @@ const Sales: React.FC<SalesProps> = ({
                               level="M"
                             />
                             {template.showUpiIdText && (
-                              <span className="text-[0.48em] font-mono font-bold mt-0.5 uppercase text-black">{(lastSavedSale?.businessSnapshot || data.business).upiId}</span>
+                              <span className="text-[0.48em] font-mono font-bold mt-0.5 uppercase text-black">{(lastSavedSale?.businessSnapshot || data.business)?.upiId}</span>
                             )}
                           </div>
                         );
@@ -2517,7 +2838,20 @@ const Sales: React.FC<SalesProps> = ({
                   <tbody className="divide-y divide-gray-100 font-bold" style={{ fontSize: '0.8em' }}>
                     {lastSavedSale.items.map((it, i) => (
                       <tr key={i}>
-                        <td className="py-2 uppercase leading-tight pr-1">{it.productName}</td>
+                        <td className="py-2 uppercase leading-tight pr-1">
+                          {it.productName}
+                          {(it.hsnCode || it.gstPercent) ? (
+                            <div className="text-[0.6em] opacity-50">
+                              {it.hsnCode ? `HSN: ${it.hsnCode}` : ''}{it.hsnCode && it.gstPercent ? ' • ' : ''}{it.gstPercent ? `GST ${it.gstPercent}%` : ''}
+                            </div>
+                          ) : null}
+                          {it.serialOrBatch ? (
+                            <div className="text-[0.6em] opacity-60">S/N / Batch: {it.serialOrBatch}</div>
+                          ) : null}
+                          {it.warrantyNote ? (
+                            <div className="text-[0.6em] opacity-60">Note/Warranty: {it.warrantyNote}</div>
+                          ) : null}
+                        </td>
                         <td className="py-2 text-center whitespace-nowrap">{it.quantity}{it.unit}</td>
                         {(template?.applyToPrinting ? template.showRatePerUnit : true) && <td className="py-2 text-right whitespace-nowrap">₹{it.rate}</td>}
                         <td className="py-2 text-right whitespace-nowrap">₹{it.total.toLocaleString()}</td>
@@ -2543,7 +2877,7 @@ const Sales: React.FC<SalesProps> = ({
                         upiTargetAmt = Math.max(0, lastSavedSale.totalAmount - lastSavedSale.amountPaid);
                         upiLabel = `₹${upiTargetAmt.toLocaleString()} (Due Balance)`;
                       }
-                      const upiUrl = `upi://pay?pa=${encodeURIComponent((lastSavedSale?.businessSnapshot || data.business).upiId)}&pn=${encodeURIComponent((lastSavedSale?.businessSnapshot || data.business).name || '')}&am=${upiTargetAmt}&tr=${encodeURIComponent(lastSavedSale.invoiceNumber)}&cu=INR&tn=${encodeURIComponent('Bill #' + lastSavedSale.invoiceNumber)}`;
+                      const upiUrl = `upi://pay?pa=${encodeURIComponent((lastSavedSale?.businessSnapshot || data.business)?.upiId || '')}&pn=${encodeURIComponent((lastSavedSale?.businessSnapshot || data.business)?.name || '')}&am=${upiTargetAmt}&tr=${encodeURIComponent(lastSavedSale.invoiceNumber)}&cu=INR&tn=${encodeURIComponent('Bill #' + lastSavedSale.invoiceNumber)}`;
 
                       return (
                         <div className="flex-1 max-w-[260px] p-3 bg-slate-50 border border-slate-200 rounded-2xl flex flex-col items-center justify-center text-center">
@@ -2557,7 +2891,7 @@ const Sales: React.FC<SalesProps> = ({
                           </div>
                           {template.showUpiIdText && (
                             <span className="text-[0.55em] font-mono font-black mt-2 uppercase text-slate-900 bg-white px-2.5 py-0.5 rounded-md border border-slate-200">
-                              {(lastSavedSale?.businessSnapshot || data.business).upiId}
+                              {(lastSavedSale?.businessSnapshot || data.business)?.upiId}
                             </span>
                           )}
                           <p className="mt-1 text-[0.5em] font-bold text-slate-400 uppercase tracking-tight">
@@ -2630,7 +2964,7 @@ const Sales: React.FC<SalesProps> = ({
                           upiTargetAmt = Math.max(0, lastSavedSale.totalAmount - lastSavedSale.amountPaid);
                           upiLabel = `₹${upiTargetAmt.toLocaleString()} (Due)`;
                         }
-                        const upiUrl = `upi://pay?pa=${encodeURIComponent((lastSavedSale?.businessSnapshot || data.business).upiId)}&pn=${encodeURIComponent((lastSavedSale?.businessSnapshot || data.business).name || '')}&am=${upiTargetAmt}&tr=${encodeURIComponent(lastSavedSale.invoiceNumber)}&cu=INR&tn=${encodeURIComponent('Bill #' + lastSavedSale.invoiceNumber)}`;
+                        const upiUrl = `upi://pay?pa=${encodeURIComponent((lastSavedSale?.businessSnapshot || data.business)?.upiId || '')}&pn=${encodeURIComponent((lastSavedSale?.businessSnapshot || data.business)?.name || '')}&am=${upiTargetAmt}&tr=${encodeURIComponent(lastSavedSale.invoiceNumber)}&cu=INR&tn=${encodeURIComponent('Bill #' + lastSavedSale.invoiceNumber)}`;
 
                         return (
                           <div className="w-full mt-3 pt-2 border-t border-dashed border-gray-400 flex flex-col items-center justify-center text-center">
@@ -2643,7 +2977,7 @@ const Sales: React.FC<SalesProps> = ({
                               />
                             </div>
                             {template.showUpiIdText && (
-                              <p className="font-mono font-bold mt-1 uppercase" style={{ fontSize: '0.55em' }}>{(lastSavedSale?.businessSnapshot || data.business).upiId}</p>
+                              <p className="font-mono font-bold mt-1 uppercase" style={{ fontSize: '0.55em' }}>{(lastSavedSale?.businessSnapshot || data.business)?.upiId}</p>
                             )}
                             <p className="opacity-50 uppercase font-bold mt-0.5" style={{ fontSize: '0.45em' }}>GPay • PhonePe • Paytm • UPI</p>
                           </div>
@@ -2668,7 +3002,7 @@ const Sales: React.FC<SalesProps> = ({
                       upiTargetAmt = Math.max(0, lastSavedSale.totalAmount - lastSavedSale.amountPaid);
                       upiLabel = `₹${upiTargetAmt.toLocaleString()} (Due Balance)`;
                     }
-                    const upiUrl = `upi://pay?pa=${encodeURIComponent((lastSavedSale?.businessSnapshot || data.business).upiId)}&pn=${encodeURIComponent((lastSavedSale?.businessSnapshot || data.business).name || '')}&am=${upiTargetAmt}&tr=${encodeURIComponent(lastSavedSale.invoiceNumber)}&cu=INR&tn=${encodeURIComponent('Bill #' + lastSavedSale.invoiceNumber)}`;
+                    const upiUrl = `upi://pay?pa=${encodeURIComponent((lastSavedSale?.businessSnapshot || data.business)?.upiId || '')}&pn=${encodeURIComponent((lastSavedSale?.businessSnapshot || data.business)?.name || '')}&am=${upiTargetAmt}&tr=${encodeURIComponent(lastSavedSale.invoiceNumber)}&cu=INR&tn=${encodeURIComponent('Bill #' + lastSavedSale.invoiceNumber)}`;
 
                     return (
                       <div className="mt-6 mb-2 flex flex-col items-center justify-center text-center">
@@ -2682,14 +3016,503 @@ const Sales: React.FC<SalesProps> = ({
                             />
                           </div>
                           {template.showUpiIdText && (
-                            <span className="text-[0.55em] font-mono font-bold mt-1 uppercase text-slate-800">{(lastSavedSale?.businessSnapshot || data.business).upiId}</span>
+                            <span className="text-[0.55em] font-mono font-bold mt-1 uppercase text-slate-800">{(lastSavedSale?.businessSnapshot || data.business)?.upiId}</span>
                           )}
                         </div>
                       </div>
                     );
                   })()
                 )}
+
+                {(() => {
+                  const sBiz: any = lastSavedSale?.businessSnapshot || data.business || {};
+                  return (
+                    <>
+                      {!isThermal && (sBiz?.bankDetails?.accountNumber || sBiz?.bankAccount) && (
+                        <div className="mt-4 p-2.5 bg-slate-50 border border-slate-200 rounded-xl text-[0.6em] text-slate-700">
+                          <span className="font-black uppercase mr-1">Bank Details:</span>
+                          {sBiz?.bankDetails?.bankName ? `${sBiz.bankDetails.bankName} • ` : ''}
+                          A/C: <span className="font-mono font-bold">{sBiz?.bankDetails?.accountNumber || sBiz?.bankAccount}</span>
+                          {sBiz?.bankDetails?.ifsc ? ` • IFSC: ${sBiz.bankDetails.ifsc}` : ''}
+                        </div>
+                      )}
+                      {!isThermal && !sBiz?.upiId && sBiz?.upiQrImage && (
+                        <div className="mt-4 flex justify-center">
+                          <img src={sBiz.upiQrImage} alt="UPI QR" className="w-24 h-24 object-contain border border-slate-200 rounded-lg p-1 bg-white" />
+                        </div>
+                      )}
+                      {(sBiz?.invoiceFooter || template?.footerText) && (
+                        <p className="mt-5 text-center font-bold italic opacity-70" style={{ fontSize: '0.6em' }}>
+                          {sBiz.invoiceFooter || template?.footerText}
+                        </p>
+                      )}
+                      {!isThermal && (
+                        <div className="mt-8 flex justify-between items-end px-1">
+                          <div className="text-center">
+                            <div className="w-24 mx-auto mb-1 border-t border-black"></div>
+                            <p className="font-black uppercase opacity-60" style={{ fontSize: '0.45em' }}>Receiver</p>
+                          </div>
+                          <div className="text-center">
+                            {sBiz?.authorizedSignature && (
+                              <img src={sBiz.authorizedSignature} alt="Authorized Signature" className="h-10 mx-auto mb-1 object-contain" />
+                            )}
+                            <div className="w-28 mx-auto mb-1 border-t border-black"></div>
+                            <p className="font-black uppercase opacity-60" style={{ fontSize: '0.45em' }}>Authorized Signatory</p>
+                          </div>
+                        </div>
+                      )}
+                      {(sBiz?.invoiceTerms || template?.termsText) && (
+                        <p className="mt-4 text-center opacity-50 leading-tight border-t border-dotted border-gray-300 pt-2" style={{ fontSize: '0.42em' }}>
+                          {sBiz.invoiceTerms || template?.termsText}
+                        </p>
+                      )}
+                    </>
+                  );
+                })()}
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {separatePaymentPrompt && (
+        <div className="fixed inset-0 z-[220] bg-slate-900/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl p-6 max-w-lg w-full shadow-2xl space-y-4">
+            <div>
+              <span className="px-2.5 py-0.5 rounded-lg bg-amber-100 text-amber-800 text-[10px] font-black uppercase">
+                Separate Payments Required
+              </span>
+              <h3 className="text-lg font-black text-slate-800 mt-2">Confirm Brand-Wise Payment Allocation</h3>
+              <p className="text-xs text-slate-600 mt-1">{separatePaymentPrompt.message}</p>
+            </div>
+            <div className="space-y-2.5 max-h-60 overflow-y-auto">
+              {separatePaymentPrompt.brands.map((b) => (
+                <div key={b.id} className="p-3 rounded-2xl border border-slate-200 bg-slate-50 space-y-2">
+                  <div className="flex justify-between items-center">
+                    <span className="font-bold text-sm text-slate-800">{b.name}</span>
+                    <span className="text-[10px] font-semibold text-slate-500">
+                      {b.legalEntity || 'Common entity'} {b.bankAccount ? `• Acct ${b.bankAccount}` : ''}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <select
+                      className="px-2.5 py-1.5 bg-white border border-slate-200 rounded-xl text-xs font-bold"
+                      value={separatePaymentPrompt.perBrandMethods[b.id]?.method || 'Cash'}
+                      onChange={(e) =>
+                        setSeparatePaymentPrompt((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                perBrandMethods: {
+                                  ...prev.perBrandMethods,
+                                  [b.id]: { ...prev.perBrandMethods[b.id], method: e.target.value },
+                                },
+                              }
+                            : prev
+                        )
+                      }
+                    >
+                      <option value="Cash">Cash</option>
+                      <option value="UPI">UPI</option>
+                      <option value="Card">Card</option>
+                      <option value="Bank Transfer">Bank Transfer</option>
+                      <option value="Pending">Pending Due</option>
+                    </select>
+                    <input
+                      type="text"
+                      placeholder="UTR / Reference (optional)"
+                      className="px-2.5 py-1.5 bg-white border border-slate-200 rounded-xl text-xs"
+                      value={separatePaymentPrompt.perBrandMethods[b.id]?.reference || ''}
+                      onChange={(e) =>
+                        setSeparatePaymentPrompt((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                perBrandMethods: {
+                                  ...prev.perBrandMethods,
+                                  [b.id]: { ...prev.perBrandMethods[b.id], reference: e.target.value },
+                                },
+                              }
+                            : prev
+                        )
+                      }
+                    />
+                  </div>
+                </div>
+              ))}
+            </div>
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setSeparatePaymentPrompt(null)}
+                className="px-4 py-2 rounded-xl bg-slate-100 text-slate-700 text-xs font-bold"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmSeparatePayments}
+                className="px-5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold"
+              >
+                Issue Separate Brand Invoices
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* PRODUCT LIST PICKER DIALOG */}
+      {showProductPicker && (
+        <div
+          className="fixed inset-0 z-[220] bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-2 sm:p-4 no-print"
+          onClick={() => setShowProductPicker(false)}
+        >
+          <div
+            className="bg-white rounded-3xl w-full max-w-3xl max-h-[90vh] flex flex-col shadow-2xl overflow-hidden border border-slate-200"
+            onClick={e => e.stopPropagation()}
+          >
+            {/* Dialog Header */}
+            <div className="px-4 sm:px-6 py-4 bg-slate-900 text-white flex items-center justify-between gap-3 shrink-0">
+              <div>
+                <h3 className="text-base sm:text-lg font-black tracking-tight">Select Products</h3>
+                <p className="text-[11px] text-slate-400">
+                  Tap <span className="text-emerald-400 font-bold">+ Add</span> to send items straight to your cart below
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <div className="hidden sm:flex bg-slate-800 p-0.5 rounded-lg border border-slate-700">
+                  {(['Retail', 'Wholesale'] as PriceTier[]).map(t => (
+                    <button
+                      key={t}
+                      type="button"
+                      onClick={() => setFormData(prev => ({ ...prev, tier: t }))}
+                      className={`px-2.5 py-1 rounded-md text-[10px] font-black uppercase transition-all ${
+                        formData.tier === t ? 'bg-indigo-500 text-white' : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      {t}
+                    </button>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowProductPicker(false)}
+                  className="w-9 h-9 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white font-black flex items-center justify-center transition-colors"
+                  aria-label="Close product picker"
+                >
+                  ✕
+                </button>
+              </div>
+            </div>
+
+            {/* Search, Filter Pills & Custom Item Toggle */}
+            <div className="px-4 sm:px-6 py-3 bg-slate-50 border-b border-slate-200 space-y-2.5 shrink-0">
+              <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
+                <div className="relative flex-1 min-w-[200px]">
+                  <IconSearch className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    ref={pickerSearchRef}
+                    type="text"
+                    placeholder="Search name, code, SKU, part no., barcode, brand..."
+                    value={pickerSearch}
+                    onChange={e => {
+                      setPickerSearch(e.target.value);
+                      setPickerLazyLimit(80);
+                    }}
+                    className="w-full pl-9 pr-8 py-2.5 bg-white border border-slate-200 rounded-xl text-xs font-bold text-slate-800 outline-none focus:ring-2 focus:ring-indigo-500"
+                  />
+                  {pickerSearch && (
+                    <button
+                      type="button"
+                      onClick={() => setPickerSearch('')}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 text-xs font-bold"
+                      aria-label="Clear search"
+                    >
+                      ✕
+                    </button>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowCustomItemForm(prev => !prev)}
+                  className={`px-3.5 py-2.5 rounded-xl text-xs font-black uppercase tracking-wider shrink-0 transition-colors border ${
+                    showCustomItemForm
+                      ? 'bg-sky-600 text-white border-sky-600'
+                      : 'bg-white text-sky-700 border-sky-200 hover:bg-sky-50'
+                  }`}
+                >
+                  {showCustomItemForm ? 'Close Custom Form' : '+ Custom / Service'}
+                </button>
+              </div>
+
+              {/* Group Filter Pills */}
+              <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+                {([
+                  ['All', 'All'],
+                  ['goods', 'Goods & Parts'],
+                  ['service', 'Services'],
+                  ['electronics', 'Elec & Audio'],
+                  ['medical', 'Medical'],
+                  ['raw', 'Raw / Other'],
+                ] as const).map(([grp, label]) => (
+                  <button
+                    key={grp}
+                    type="button"
+                    onClick={() => {
+                      setPickerGroupFilter(grp);
+                      setPickerLazyLimit(80);
+                    }}
+                    className={`px-3 py-1 rounded-full text-[10px] font-black uppercase whitespace-nowrap transition-all border ${
+                      pickerGroupFilter === grp
+                        ? 'bg-indigo-600 text-white border-indigo-600 shadow-2xs'
+                        : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+                <span className="ml-auto text-[10px] font-bold text-slate-400 whitespace-nowrap pl-2">
+                  {pickerProducts.length} found
+                </span>
+              </div>
+
+              {/* Optional Custom / Service Item Mini-Form */}
+              {showCustomItemForm && (
+                <form
+                  onSubmit={handleAddCustomItemToCart}
+                  className="p-3 bg-sky-50/80 border border-sky-200 rounded-2xl space-y-2.5"
+                >
+                  <p className="text-[10px] font-black uppercase text-sky-800 tracking-wider">
+                    Add Custom Item / Repair / Service Charge
+                  </p>
+                  <div className="grid grid-cols-12 gap-2">
+                    <input
+                      type="text"
+                      required
+                      placeholder="Item or service name (e.g. AC Repair, Oil Change)..."
+                      value={customItemDraft.name}
+                      onChange={e => setCustomItemDraft(prev => ({ ...prev, name: e.target.value }))}
+                      className="col-span-12 sm:col-span-5 px-3 py-2 bg-white border border-sky-200 rounded-xl text-xs font-bold outline-none focus:ring-2 focus:ring-sky-400"
+                    />
+                    <input
+                      type="number"
+                      step="any"
+                      min="0.001"
+                      placeholder="Qty"
+                      value={customItemDraft.quantity}
+                      onChange={e => setCustomItemDraft(prev => ({ ...prev, quantity: Number(e.target.value) }))}
+                      className="col-span-3 sm:col-span-2 px-2 py-2 bg-white border border-sky-200 rounded-xl text-xs font-bold text-center outline-none focus:ring-2 focus:ring-sky-400"
+                    />
+                    <select
+                      value={customItemDraft.unit}
+                      onChange={e => setCustomItemDraft(prev => ({ ...prev, unit: e.target.value }))}
+                      className="col-span-4 sm:col-span-2 px-2 py-2 bg-white border border-sky-200 rounded-xl text-xs font-bold uppercase outline-none focus:ring-2 focus:ring-sky-400"
+                    >
+                      {UNITS.map(u => (
+                        <option key={u} value={u}>{u}</option>
+                      ))}
+                    </select>
+                    <input
+                      type="number"
+                      step="any"
+                      min="0"
+                      placeholder="Rate (₹)"
+                      value={customItemDraft.rate || ''}
+                      onChange={e => setCustomItemDraft(prev => ({ ...prev, rate: Number(e.target.value) }))}
+                      className="col-span-5 sm:col-span-3 px-3 py-2 bg-white border border-sky-200 rounded-xl text-xs font-bold text-right outline-none focus:ring-2 focus:ring-sky-400"
+                    />
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="text"
+                      placeholder="Serial / Vehicle / Batch No. (optional)"
+                      value={customItemDraft.serialOrBatch}
+                      onChange={e => setCustomItemDraft(prev => ({ ...prev, serialOrBatch: e.target.value }))}
+                      className="flex-1 min-w-[140px] px-3 py-1.5 bg-white border border-sky-200 rounded-xl text-[11px] font-medium outline-none"
+                    />
+                    <input
+                      type="text"
+                      placeholder="Warranty / Note (optional)"
+                      value={customItemDraft.warrantyNote}
+                      onChange={e => setCustomItemDraft(prev => ({ ...prev, warrantyNote: e.target.value }))}
+                      className="w-36 px-3 py-1.5 bg-white border border-sky-200 rounded-xl text-[11px] font-medium outline-none"
+                    />
+                    <input
+                      type="number"
+                      step="any"
+                      min="0"
+                      max="100"
+                      placeholder="GST %"
+                      value={customItemDraft.gstPercent || ''}
+                      onChange={e => setCustomItemDraft(prev => ({ ...prev, gstPercent: Number(e.target.value) }))}
+                      className="w-20 px-2.5 py-1.5 bg-white border border-sky-200 rounded-xl text-[11px] font-bold text-center outline-none"
+                    />
+                    <button
+                      type="submit"
+                      className="px-4 py-1.5 bg-sky-600 hover:bg-sky-700 text-white rounded-xl text-xs font-black uppercase tracking-wider active:scale-95 transition-all"
+                    >
+                      + Add to Cart
+                    </button>
+                  </div>
+                </form>
+              )}
+            </div>
+
+            {/* Scrollable Product List */}
+            <div
+              className="flex-1 overflow-y-auto p-3 sm:p-4 space-y-2"
+              onScroll={e => handleLazyScroll(e, 'picker')}
+            >
+              {pickerProducts.length === 0 ? (
+                <div className="py-14 text-center">
+                  <p className="text-sm font-black text-slate-600">No matching products found</p>
+                  <p className="text-xs text-slate-400 mt-1 mb-3">Try a different search or add a custom/service item above.</p>
+                  {!showCustomItemForm && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCustomItemDraft(prev => ({ ...prev, name: pickerSearch.trim() }));
+                        setShowCustomItemForm(true);
+                      }}
+                      className="px-4 py-2 bg-sky-600 hover:bg-sky-700 text-white rounded-xl text-xs font-black uppercase tracking-wider"
+                    >
+                      + Add "{pickerSearch.trim() || 'Custom Item'}" to Cart
+                    </button>
+                  )}
+                </div>
+              ) : (
+                pickerProducts.slice(0, pickerLazyLimit).map(p => {
+                  const rate = formData.tier === 'Wholesale' ? (p.wholesaleRate || p.defaultRate) : p.defaultRate;
+                  const tracks = shouldTrackStock(p);
+                  const stockNum = Number(p.currentStock ?? 0);
+                  const inCartQty = cartQtyByProductId.get(p.id) || 0;
+                  const itemBrand = getBrand(p.brandId || 'amfp');
+                  const typeMeta = getItemTypeMeta(p.productType);
+
+                  return (
+                    <div
+                      key={p.id}
+                      className={`p-3 rounded-2xl border flex items-center justify-between gap-3 transition-all ${
+                        inCartQty > 0
+                          ? 'bg-emerald-50/70 border-emerald-300 shadow-2xs'
+                          : 'bg-white border-slate-200 hover:border-indigo-300 hover:bg-indigo-50/20'
+                      }`}
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <p className="font-black text-slate-900 uppercase text-xs sm:text-sm truncate">
+                            {p.name}
+                          </p>
+                          {inCartQty > 0 && (
+                            <span className="px-1.5 py-0.5 rounded-full bg-emerald-600 text-white text-[9px] font-black uppercase">
+                              In Cart: {inCartQty}
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 mt-1 text-[10px]">
+                          {brands.length > 1 && itemBrand && (
+                            <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-bold">
+                              {itemBrand.name}
+                            </span>
+                          )}
+                          <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 font-semibold">
+                            {typeMeta.shortLabel}
+                          </span>
+                          {(p.code || p.sku || p.partNumber) && (
+                            <span className="text-slate-400 font-semibold">
+                              {p.partNumber ? `Part: ${p.partNumber}` : `SKU: ${p.sku || p.code}`}
+                            </span>
+                          )}
+                          <span
+                            className={`font-bold ${
+                              !tracks
+                                ? 'text-sky-600'
+                                : stockNum <= 0
+                                ? 'text-amber-700'
+                                : 'text-emerald-700'
+                            }`}
+                          >
+                            {!tracks ? 'No stock tracked' : stockNum <= 0 ? `Stock: ${stockNum} (Can bill)` : `Stock: ${stockNum} ${p.unit}`}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-3 shrink-0">
+                        <div className="text-right">
+                          <p className="text-sm font-black text-indigo-700">₹{Number(rate).toLocaleString()}</p>
+                          <p className="text-[10px] font-semibold text-slate-400 uppercase">/{p.unit || 'pcs'}</p>
+                        </div>
+
+                        {inCartQty > 0 ? (
+                          <div className="flex items-center rounded-xl border border-emerald-400 bg-white overflow-hidden shadow-2xs">
+                            <button
+                              type="button"
+                              onClick={() => decrementProductInCart(p.id)}
+                              className="w-8 h-9 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-black text-base flex items-center justify-center active:bg-emerald-200"
+                              aria-label={`Remove one ${p.name}`}
+                            >
+                              −
+                            </button>
+                            <span className="w-9 text-center font-black text-xs text-slate-900">
+                              {inCartQty}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => addProductToCart(p)}
+                              className="w-8 h-9 bg-emerald-600 hover:bg-emerald-700 text-white font-black text-base flex items-center justify-center active:bg-emerald-800"
+                              aria-label={`Add one more ${p.name}`}
+                            >
+                              +
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => addProductToCart(p)}
+                            className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black uppercase tracking-wider shadow-2xs active:scale-95 transition-all"
+                          >
+                            + Add
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+              {pickerProducts.length > pickerLazyLimit && (
+                <div className="text-center py-2">
+                  <button
+                    type="button"
+                    onClick={() => setPickerLazyLimit(prev => prev + 80)}
+                    className="px-4 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold"
+                  >
+                    Load more ({pickerProducts.length - pickerLazyLimit} remaining)
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* Sticky Dialog Footer */}
+            <div className="px-4 sm:px-6 py-3.5 bg-slate-900 text-white flex items-center justify-between gap-3 shrink-0">
+              <div className="flex items-center gap-3">
+                <span className="text-xs font-bold text-slate-300">
+                  {validCartItemsCount} {validCartItemsCount === 1 ? 'item' : 'items'} in cart
+                </span>
+                <span className="text-slate-600">•</span>
+                <span className="text-base sm:text-lg font-black text-emerald-400">
+                  ₹{currentTotal.toLocaleString()}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowProductPicker(false);
+                  setMobileTab('cart');
+                }}
+                className="px-5 py-2.5 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black rounded-xl text-xs uppercase tracking-wider active:scale-95 transition-all shadow-lg"
+              >
+                Done • View Cart
+              </button>
             </div>
           </div>
         </div>

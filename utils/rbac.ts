@@ -19,11 +19,29 @@ export const ALL_PERMISSIONS_BY_CATEGORY: PermissionCategory[] = [
     label: 'Product Management',
     permissions: [
       { key: 'products.view', label: 'View Products', description: 'View list of products and prices' },
-      { key: 'products.add', label: 'Add Product', description: 'Create new products' },
-      { key: 'products.edit', label: 'Edit Product', description: 'Modify existing product details' },
-      { key: 'products.delete', label: 'Delete Product', description: 'Remove products from catalog' },
-      { key: 'products.import', label: 'Import Products', description: 'Bulk import products via CSV/Excel' },
+      { key: 'products.add', label: 'Add Product (Super Admin)', description: 'Create new products — Super Admin only' },
+      { key: 'products.edit', label: 'Edit Product (Super Admin)', description: 'Modify existing product details — Super Admin only' },
+      { key: 'products.delete', label: 'Delete Product (Super Admin)', description: 'Archive/remove products — Super Admin only' },
+      { key: 'products.import', label: 'Import Products (Super Admin)', description: 'Bulk import/update products — Super Admin only' },
+      { key: 'products.transfer', label: 'Transfer Product Brand (Super Admin)', description: 'Reassign product master records across brands — Super Admin only' },
       { key: 'products.export', label: 'Export Products', description: 'Export catalog data' },
+    ],
+  },
+  {
+    category: 'Brands',
+    label: 'Brand Management',
+    permissions: [
+      { key: 'brands.view', label: 'View Assigned Brands', description: 'View accessible brand profiles' },
+      { key: 'brands.manage', label: 'Manage Brands (Super Admin)', description: 'Create, edit, activate, deactivate, and archive brands — Super Admin only' },
+    ],
+  },
+  {
+    category: 'Finance',
+    label: 'Multi-Brand Finance',
+    permissions: [
+      { key: 'finance.view', label: 'View Brand Finance', description: 'View brand financial summaries and ledgers' },
+      { key: 'finance.manage', label: 'Manage Brand Finance (Super Admin)', description: 'Shared expenses, journals, returns, refunds, and backups — Super Admin only' },
+      { key: 'admin.reset', label: 'System & Brand Reset (Super Admin)', description: 'Protected reset operations with reauthentication — Super Admin only' },
     ],
   },
   {
@@ -184,14 +202,32 @@ export const ALL_PERMISSIONS_BY_CATEGORY: PermissionCategory[] = [
 
 export const ALL_PERMISSIONS: Permission[] = ALL_PERMISSIONS_BY_CATEGORY.flatMap(c => c.permissions.map(p => p.key));
 
+export const SUPER_ADMIN_ONLY_PERMISSIONS: ReadonlySet<Permission> = new Set<Permission>([
+  'brands.manage',
+  'products.add',
+  'products.edit',
+  'products.delete',
+  'products.import',
+  'products.transfer',
+  'finance.manage',
+  'admin.reset',
+  'access_control.manage_roles',
+  'access_control.manage_users',
+]);
+
+export const isSuperAdminOnlyPermission = (permission: Permission): boolean =>
+  SUPER_ADMIN_ONLY_PERMISSIONS.has(permission);
+
 export const DEFAULT_ROLE_PERMISSIONS: Record<UserRole, Permission[]> = {
   super_admin: [...ALL_PERMISSIONS],
-  admin: ALL_PERMISSIONS.filter(p => p !== 'access_control.manage_roles'), // Admin has almost all except super-admin restrictions
+  // Admin cannot edit/add/delete/import/transfer product masters, manage brands, or run system resets.
+  admin: ALL_PERMISSIONS.filter(p => !SUPER_ADMIN_ONLY_PERMISSIONS.has(p)),
   manager: [
     'dashboard.view',
-    'products.view', 'products.add', 'products.edit', 'products.delete', 'products.import', 'products.export',
-    'inventory.view', 'inventory.add', 'inventory.edit', 'inventory.delete', 'inventory.stock_adjustment', 'inventory.stock_transfer', 'inventory.view_cost_price',
-    'sales.view', 'sales.create', 'sales.edit', 'sales.cancel', 'sales.print', 'sales.share', 'sales.apply_discount', 'sales.view_profit',
+    'brands.view',
+    'products.view', 'products.export',
+    'inventory.view', 'inventory.add', 'inventory.edit', 'inventory.stock_adjustment', 'inventory.stock_transfer', 'inventory.view_cost_price',
+    'sales.view', 'sales.create', 'sales.print', 'sales.share', 'sales.view_profit',
     'customers.view', 'customers.add', 'customers.edit',
     'suppliers.view', 'suppliers.add', 'suppliers.edit',
     'purchases.view', 'purchases.create', 'purchases.edit',
@@ -200,14 +236,14 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<UserRole, Permission[]> = {
     'reports.view_sales', 'reports.view_purchase', 'reports.view_inventory', 'reports.view_profit', 'reports.export',
     'employees.view',
     'settings.view',
-    'ai.allow',
     'backup.create',
     'printer.print',
   ],
   sales_executive: [
     'dashboard.view',
+    'brands.view',
     'products.view',
-    'sales.view', 'sales.create', 'sales.edit', 'sales.print', 'sales.share', 'sales.apply_discount',
+    'sales.view', 'sales.create', 'sales.print', 'sales.share',
     'customers.view', 'customers.add', 'customers.edit',
     'reports.view_sales',
     'printer.print',
@@ -297,6 +333,9 @@ export function getPermissionsForUser(user: User | null, customRoles: Role[] = [
     if (!permissions.includes('sensitive.view_cost')) permissions.push('sensitive.view_cost');
   }
 
+  // Strictly strip Super Admin-only permissions from any non-super_admin account, even custom roles.
+  permissions = permissions.filter(p => !SUPER_ADMIN_ONLY_PERMISSIONS.has(p));
+
   permissionCache.set(cacheKey, permissions);
   return permissions;
 }
@@ -309,6 +348,7 @@ export function hasPermission(user: User | null, customRoles: Role[] = [], permi
   if (!user) return false;
   if (!user.isActive || user.isLocked) return false;
   if (user.role === 'super_admin') return true;
+  if (SUPER_ADMIN_ONLY_PERMISSIONS.has(permission)) return false;
 
   const userPermissions = getPermissionsForUser(user, customRoles);
   return userPermissions.includes(permission);

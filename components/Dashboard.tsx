@@ -2,6 +2,7 @@ import React, { useState, useMemo } from 'react';
 import { AppData, DashboardWidget, DashboardWidgetType } from '../types';
 import { AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, PieChart, Pie, Cell, Legend, BarChart, Bar } from 'recharts';
 import { canViewSensitiveFinancials, hasPermission } from '../utils/rbac';
+import { useBrands } from '../src/context/BrandContext';
 
 interface DashboardProps {
   data: AppData;
@@ -36,29 +37,51 @@ const Dashboard: React.FC<DashboardProps> = ({ data, updateData }) => {
   const today = new Date();
   const todayStr = today.toISOString().split('T')[0];
 
-  const totalSales = useMemo(() => data.sales.filter(s => !s.isMistake).reduce((sum, s) => sum + s.totalAmount, 0), [data.sales]);
-  const todaySales = useMemo(() => data.sales.filter(s => !s.isMistake && s.date === todayStr).reduce((sum, s) => sum + s.totalAmount, 0), [data.sales, todayStr]);
-  const totalExpenses = data.expenses.reduce((sum, e) => sum + e.amount, 0);
+  const { brands, selectedBrandId, activeBrand, matchesSelectedBrand } = useBrands();
+
+  // Brand-scoped views
+  const brandSales = useMemo(() => (data.sales || []).filter(s => !s.isMistake && s.status !== 'Cancelled' && matchesSelectedBrand(s.brandId)), [data.sales, matchesSelectedBrand]);
+  const brandExpenses = useMemo(() => (data.expenses || []).filter(e => matchesSelectedBrand(e.brandId)), [data.expenses, matchesSelectedBrand]);
+  const brandProducts = useMemo(() => (data.products || []).filter(p => !p.isArchived && matchesSelectedBrand(p.brandId)), [data.products, matchesSelectedBrand]);
+
+  const brandComparison = useMemo(() => {
+    if (selectedBrandId !== 'all' || brands.length <= 1) return [];
+    return brands.map((b) => {
+      const sales = (data.sales || []).filter(s => !s.isMistake && s.status !== 'Cancelled' && (s.brandId || 'amfp') === b.id);
+      const exps = (data.expenses || []).filter(e => (e.brandId || 'amfp') === b.id);
+      const revenue = sales.reduce((sum, s) => sum + Number(s.totalAmount || 0), 0);
+      const expenses = exps.reduce((sum, e) => sum + Number(e.amount || 0), 0);
+      return { id: b.id, name: b.name, prefix: b.config?.prefix || '', logo: b.config?.logo, revenue, expenses, net: revenue - expenses, count: sales.length };
+    });
+  }, [brands, selectedBrandId, data.sales, data.expenses]);
+
+  const totalSales = useMemo(() => brandSales.reduce((sum, s) => sum + s.totalAmount, 0), [brandSales]);
+  const todaySales = useMemo(() => brandSales.filter(s => s.date === todayStr).reduce((sum, s) => sum + s.totalAmount, 0), [brandSales, todayStr]);
+  const totalExpenses = brandExpenses.reduce((sum, e) => sum + e.amount, 0);
   const profit = totalSales - totalExpenses;
   const totalCustomers = data.customers.length;
   const totalDues = data.customers.reduce((sum, c) => sum + (c.pendingBalance || 0), 0);
 
-  const lowStockProducts = data.products.filter(p => 
+  const lowStockProducts = brandProducts.filter(p => 
     p.currentStock !== undefined && p.minThreshold !== undefined && p.currentStock <= p.minThreshold
   );
 
   // Pie Chart Data (Inventory)
   const inventoryDist = useMemo(() => {
-    const counts = { 'FinishedGood': 0, 'RawMaterial': 0, 'Other': 0 };
+    const counts = { goods: 0, electronics: 0, medical: 0, raw: 0 };
     data.products.forEach(p => {
-      if (p.productType === 'FinishedGood') counts.FinishedGood += (p.currentStock || 0);
-      else if (p.productType === 'RawMaterial') counts.RawMaterial += (p.currentStock || 0);
-      else counts.Other += (p.currentStock || 0);
+      if (p.productType === 'Service' || p.productType === 'Software' || p.trackStock === false) return;
+      const qty = Math.max(0, p.currentStock || 0);
+      if (['Computer', 'Audio', 'Electronics', 'Electrical'].includes(p.productType || '')) counts.electronics += qty;
+      else if (['Medicine', 'Surgical'].includes(p.productType || '')) counts.medical += qty;
+      else if (['RawMaterial', 'Consumable'].includes(p.productType || '')) counts.raw += qty;
+      else counts.goods += qty;
     });
     return [
-      { name: 'Finished', value: counts.FinishedGood, color: '#6366f1' },
-      { name: 'Raw', value: counts.RawMaterial, color: '#10b981' },
-      { name: 'Other', value: counts.Other, color: '#f59e0b' }
+      { name: 'Products & Parts', value: counts.goods, color: '#6366f1' },
+      { name: 'Elec & Audio', value: counts.electronics, color: '#8b5cf6' },
+      { name: 'Medical & Pharma', value: counts.medical, color: '#10b981' },
+      { name: 'Raw / Consumables', value: counts.raw, color: '#f59e0b' }
     ].filter(d => d.value > 0);
   }, [data.products]);
 
@@ -90,14 +113,14 @@ const Dashboard: React.FC<DashboardProps> = ({ data, updateData }) => {
     const d = new Date();
     d.setDate(d.getDate() - (6 - i));
     const dateStr = d.toISOString().split('T')[0];
-    const daySales = data.sales.filter(s => !s.isMistake && s.date === dateStr).reduce((sum, s) => sum + s.totalAmount, 0);
-    const dayExpenses = data.expenses.filter(e => e.date === dateStr).reduce((sum, e) => sum + e.amount, 0);
+    const daySales = brandSales.filter(s => s.date === dateStr).reduce((sum, s) => sum + s.totalAmount, 0);
+    const dayExpenses = brandExpenses.filter(e => e.date === dateStr).reduce((sum, e) => sum + e.amount, 0);
     return { name: d.toLocaleDateString(undefined, { weekday: 'short' }), sales: daySales, expenses: dayExpenses };
   });
 
   const recentActivities = [
-    ...data.sales.map(s => ({ type: 'sale' as const, date: s.date, label: `Sale: ${s.customerName}`, amount: s.totalAmount, id: s.id, isMistake: s.isMistake })),
-    ...data.expenses.map(e => ({ type: 'expense' as const, date: e.date, label: e.description, amount: e.amount, id: e.id, isMistake: false }))
+    ...brandSales.map(s => ({ type: 'sale' as const, date: s.date, label: `Sale: ${s.customerName}`, amount: s.totalAmount, id: s.id, isMistake: s.isMistake })),
+    ...brandExpenses.map(e => ({ type: 'expense' as const, date: e.date, label: e.description, amount: e.amount, id: e.id, isMistake: false }))
   ].sort((a, b) => b.date.localeCompare(a.date)).slice(0, 6);
 
   const removeWidget = (id: string) => {
@@ -368,6 +391,58 @@ const Dashboard: React.FC<DashboardProps> = ({ data, updateData }) => {
               >
                 + {widget.label}
               </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {activeBrand && (
+        <div className="bg-indigo-50 border border-indigo-200 rounded-2xl px-4 py-3 flex items-center gap-3">
+          {activeBrand.config?.logo && <img src={activeBrand.config.logo} alt={activeBrand.name} className="w-8 h-8 rounded-lg object-contain bg-white border border-indigo-100 p-0.5" />}
+          <div>
+            <p className="text-[10px] font-black uppercase text-indigo-500 tracking-wider">Viewing Brand</p>
+            <p className="text-sm font-black text-indigo-950">{activeBrand.name}</p>
+          </div>
+        </div>
+      )}
+
+      {brandComparison.length > 0 && (canSeeRevenue || isAdmin) && (
+        <div className="bg-white rounded-3xl border border-slate-200 p-6 shadow-sm space-y-4">
+          <div className="flex items-center justify-between">
+            <h3 className="text-sm font-black uppercase tracking-wider text-slate-800">Brand-Wise Performance</h3>
+            <span className="text-xs text-slate-400 font-semibold">{brandComparison.length} Brands</span>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+            {brandComparison.map((bc) => (
+              <div key={bc.id} className="p-4 rounded-2xl border border-slate-100 bg-slate-50 space-y-2">
+                <div className="flex items-center gap-2.5">
+                  {bc.logo ? (
+                    <img src={bc.logo} alt={bc.name} className="w-8 h-8 rounded-lg object-contain bg-white border border-slate-200 p-0.5" />
+                  ) : (
+                    <div className="w-8 h-8 rounded-lg bg-indigo-100 text-indigo-700 text-xs font-black flex items-center justify-center">
+                      {(bc.prefix || bc.name.slice(0, 2)).slice(0, 2)}
+                    </div>
+                  )}
+                  <div className="min-w-0">
+                    <p className="font-black text-sm text-slate-800 truncate">{bc.name}</p>
+                    <p className="text-[10px] text-slate-400 font-bold">{bc.count} invoices</p>
+                  </div>
+                </div>
+                <div className="grid grid-cols-3 gap-2 pt-2 border-t border-slate-200/70 text-xs">
+                  <div>
+                    <span className="text-[9px] uppercase font-bold text-slate-400 block">Sales</span>
+                    <span className="font-black text-emerald-700">₹{bc.revenue.toLocaleString()}</span>
+                  </div>
+                  <div>
+                    <span className="text-[9px] uppercase font-bold text-slate-400 block">Exp</span>
+                    <span className="font-black text-rose-600">₹{bc.expenses.toLocaleString()}</span>
+                  </div>
+                  <div>
+                    <span className="text-[9px] uppercase font-bold text-slate-400 block">Net</span>
+                    <span className="font-black text-indigo-700">₹{bc.net.toLocaleString()}</span>
+                  </div>
+                </div>
+              </div>
             ))}
           </div>
         </div>

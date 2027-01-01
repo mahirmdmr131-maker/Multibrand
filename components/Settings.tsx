@@ -1,11 +1,13 @@
 import React, { useState, useRef, useEffect, useMemo } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
 import { AppData, BusinessInfo, AppTheme, User, Sale, Product, Customer, Expense, UpiQr, TemplateSettings, SaleItem } from '../types';
+import { UNIVERSAL_UNITS } from '../utils/industryCatalog';
 import { initGoogleAuth, uploadToDrive, getBackupInfo, downloadFromDrive, hasAccessToken } from '../utils/googleDrive';
 import { saveOrDownloadFile } from '../utils/fileSaver';
 import { initOneDriveAuth, uploadToOneDrive } from '../utils/oneDrive';
 import { sendOTP, generateOTP } from '../utils/otp';
 import { ALL_PERMISSIONS } from '../utils/rbac';
+import { sanitizeBackupData } from '../utils/storage';
 import { P2PNetworkSync } from './P2PNetworkSync';
 import { PostgresSyncSettings } from './PostgresSyncSettings';
 import { CloudBackupManager } from './CloudBackupManager';
@@ -56,6 +58,8 @@ const Settings: React.FC<SettingsProps> = ({ data, updateData, onManualSync, onL
   const [resetConfirm, setResetConfirm] = useState('');
   const [resetSelections, setResetSelections] = useState({ sales: false, expenses: false, products: false });
   const [isResetting, setIsResetting] = useState(false);
+  const [pendingRestore, setPendingRestore] = useState<{ fileName: string; payload: any } | null>(null);
+  const [pendingDisconnectSlot, setPendingDisconnectSlot] = useState<1 | 2 | null>(null);
 
   // Mobile Biometric Auth State
   const [mobileBioStatus, setMobileBioStatus] = useState<BiometricStatus | null>(null);
@@ -109,7 +113,7 @@ const Settings: React.FC<SettingsProps> = ({ data, updateData, onManualSync, onL
       setPreviewSize('A4');
       setLocalTemplate({
         applyToPrinting: true, showLogo: false, logoSize: 80, showSKU: false, showRatePerUnit: true, showDues: false,
-        footerText: "Thank you for choosing A M Food Processing.", termsText: "E.&O.E.",
+        footerText: "Thank you for choosing AM.", termsText: "E.&O.E.",
         brandColor: "#0f172a", includeSignatures: true, fontSize: 12, lineSpacing: 1.3, compactMode: false, borderWeight: 1,
         customFields: [], showUpiQr: true, upiQrSize: 80, upiQrX: 20, upiQrY: 20, showUpiIdText: true
       });
@@ -164,7 +168,7 @@ const Settings: React.FC<SettingsProps> = ({ data, updateData, onManualSync, onL
   const handleApplyUpi = () => {
     updateData(prev => ({
       ...prev,
-      business: prev.business ? { ...prev.business, upiId: localUpiId } : { name: 'A M Food Processing', phone: '', address: '', tagline: '', upiId: localUpiId },
+      business: prev.business ? { ...prev.business, upiId: localUpiId } : { name: 'AM', phone: '', address: '', tagline: '', upiId: localUpiId },
       templateSettings: {
         ...(prev.templateSettings || localTemplate),
         showUpiQr: true
@@ -176,7 +180,7 @@ const Settings: React.FC<SettingsProps> = ({ data, updateData, onManualSync, onL
   const handleApplyTemplate = () => {
     updateData(prev => ({
       ...prev,
-      business: prev.business ? { ...prev.business, upiId: localUpiId } : { name: 'A M Food Processing', phone: '', address: '', tagline: '', upiId: localUpiId },
+      business: prev.business ? { ...prev.business, upiId: localUpiId } : { name: 'AM', phone: '', address: '', tagline: '', upiId: localUpiId },
       templateSettings: localTemplate
     }));
     showToast('✓ Bill Template & QR Layout applied automatically to all bills!');
@@ -284,7 +288,7 @@ const Settings: React.FC<SettingsProps> = ({ data, updateData, onManualSync, onL
         updateData(prev => ({
           ...prev,
           business: prev.business ? { ...prev.business, logo: reader.result as string } : { 
-            name: 'A M Food Processing', phone: '', address: '', tagline: '', logo: reader.result as string 
+            name: 'AM', phone: '', address: '', tagline: '', logo: reader.result as string 
           }
         }));
       };
@@ -346,33 +350,54 @@ const Settings: React.FC<SettingsProps> = ({ data, updateData, onManualSync, onL
 
   const handleBrowseFolder = async (slot: 1 | 2) => {
     try {
+      if (typeof (window as any).showDirectoryPicker !== 'function') {
+        showToast('Folder auto-backup requires Chrome/Edge on desktop (not supported in this browser). Use Export Data File (.MARS) instead.');
+        return;
+      }
       // @ts-ignore - File System Access API
       const handle = await window.showDirectoryPicker({
         mode: 'readwrite'
       });
       if (handle) {
         onSetLocalHandle(handle, slot);
-        alert(`${slot === 1 ? 'Primary' : 'Secondary'} Archive connected to: ${handle.name}`);
+        showToast(`${slot === 1 ? 'Primary' : 'Secondary'} local backup folder connected: ${handle.name}`);
       }
     } catch (err: any) {
-      if (err.name !== 'AbortError') {
+      if (err?.name === 'AbortError') return;
+      if (err?.name === 'SecurityError') {
+        showToast('Direct folder access is blocked in embedded preview iframes. Open the app in a standalone tab or use Export Data File (.MARS).');
+      } else {
         console.error('Folder selection failed:', err);
-        alert('Failed to connect folder. Ensure your browser supports the File System Access API.');
+        showToast('Could not connect folder. Use Export Data File (.MARS) to download a local backup.');
       }
     }
   };
 
   const disconnectFolder = (slot: 1 | 2) => {
-    if (confirm(`Disconnect ${slot === 1 ? 'Primary' : 'Secondary'} Archive folder?`)) {
-      onSetLocalHandle(null, slot);
-    }
+    setPendingDisconnectSlot(slot);
+  };
+
+  const confirmDisconnectFolder = () => {
+    if (!pendingDisconnectSlot) return;
+    onSetLocalHandle(null, pendingDisconnectSlot);
+    showToast(`${pendingDisconnectSlot === 1 ? 'Primary' : 'Secondary'} backup folder disconnected.`);
+    setPendingDisconnectSlot(null);
   };
 
   const handleManualExport = async () => {
-    const backupData = { ...data, currentUser: null }; // Security: Don't export active session
-    const jsonString = JSON.stringify(backupData, null, 2);
-    const filename = `AM_Food_Manual_Backup_${new Date().toISOString().split('T')[0]}_${new Date().getTime()}.mars`;
-    await saveOrDownloadFile(filename, jsonString, 'application/json');
+    try {
+      const backupData = sanitizeBackupData(data);
+      const jsonString = JSON.stringify(backupData, null, 2);
+      const datePart = new Date().toISOString().split('T')[0];
+      const filename = `AM_Manual_Backup_${datePart}_${Date.now()}.mars`;
+      await saveOrDownloadFile(filename, jsonString, 'application/json');
+      const stamp = new Date().toISOString();
+      updateData(prev => ({ ...prev, lastBackupDate: stamp }));
+      showToast(`Backup downloaded: ${filename}`);
+    } catch (err: any) {
+      console.error('Manual backup export failed:', err);
+      showToast('Could not save backup file. Check browser download permissions.');
+    }
   };
 
   const handleManualImport = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -393,77 +418,96 @@ const Settings: React.FC<SettingsProps> = ({ data, updateData, onManualSync, onL
         );
 
         if (isValid) {
-          if (confirm('RESTORE WARNING: This will replace all current business data, customers, and records. Proceed?')) {
-            let upgradedUsers = [...importedData.users];
-            
-            // Database Migration and Version Checking
-            const backupVersion = importedData.version || '1.0.0';
-            const isOutdated = backupVersion < '2.0.0';
-            
-            if (isOutdated) {
-              console.log(`Migrating backup from version ${backupVersion} to 2.0.0...`);
-            }
-
-            // Migrate users
-            upgradedUsers = upgradedUsers.map((u: any) => {
-              // Automatically migrate outdated admin role to super_admin
-              if (u.role === 'admin' && isOutdated) {
-                return { ...u, role: 'super_admin' };
-              }
-              return u;
-            });
-
-            // Ensure current Super Admins are preserved or recreated
-            const currentAdmins = data.users.filter(u => u.role === 'super_admin' || u.role === 'admin');
-            currentAdmins.forEach(adminUser => {
-              const existingIdx = upgradedUsers.findIndex((u: any) => u.id === adminUser.id || u.username === adminUser.username);
-              if (existingIdx >= 0) {
-                upgradedUsers[existingIdx] = { ...upgradedUsers[existingIdx], role: 'super_admin', isActive: true, isLocked: false };
-              } else {
-                upgradedUsers.push({ ...adminUser, role: 'super_admin', isActive: true, isLocked: false });
-              }
-            });
-
-            // Fallback: If absolutely no super_admin exists in the restored data, upgrade the first user to super_admin
-            if (!upgradedUsers.some(u => u.role === 'super_admin') && upgradedUsers.length > 0) {
-              upgradedUsers[0].role = 'super_admin';
-            }
-            
-            // Clean up obsolete custom roles if needed (keep their original ids but update system roles)
-            let upgradedRoles = importedData.roles || [];
-            const superAdminRoleIdx = upgradedRoles.findIndex((r: any) => r.id === 'super_admin');
-            if (superAdminRoleIdx >= 0) {
-              upgradedRoles[superAdminRoleIdx].permissions = [...ALL_PERMISSIONS];
-            } else {
-              upgradedRoles.push({
-                id: 'super_admin',
-                name: 'Super Admin',
-                description: 'Full system ownership, user promotion, & role control',
-                permissions: [...ALL_PERMISSIONS],
-                isSystem: true
-              });
-            }
-            
-            updateData(() => ({
-              ...importedData,
-              version: '2.0.0', // Ensure database version is updated
-              users: upgradedUsers,
-              roles: upgradedRoles,
-              isInitialized: true,
-              currentUser: upgradedUsers.find(u => u.id === data.currentUser?.id) || data.currentUser || upgradedUsers[0]
-            }));
-            alert('Restore complete. Application data updated.');
-          }
+          setPendingRestore({ fileName: file.name, payload: importedData });
         } else {
-          alert('Invalid backup file. The selected JSON is not a compatible AM Manager backup.');
+          showToast('Invalid backup file. Selected file is not a compatible AM Manager backup.');
         }
-      } catch (err) {
-        alert('Restore failed: Could not parse backup file.');
+      } catch {
+        showToast('Restore failed: Could not read or parse the selected backup file.');
       }
     };
+    reader.onerror = () => {
+      showToast('Restore failed: Could not read the selected file.');
+    };
     reader.readAsText(file);
-    // Reset input so same file can be selected again if needed
     if (importFileRef.current) importFileRef.current.value = '';
+  };
+
+  const applyPendingRestore = () => {
+    if (!pendingRestore) return;
+    try {
+      const importedData = pendingRestore.payload;
+      const rawUsers = Array.isArray(importedData.users) ? importedData.users : [];
+      const backupVersion = String(importedData.version || '1.0.0');
+      const isOutdated = backupVersion < '2.0.0';
+
+      let upgradedUsers: User[] = rawUsers.map((u: any) => {
+        if (u?.role === 'admin' && isOutdated) {
+          return { ...u, role: 'super_admin' };
+        }
+        return u;
+      });
+
+      const currentAdmins = (data.users || []).filter(u => u.role === 'super_admin' || u.role === 'admin');
+      currentAdmins.forEach(adminUser => {
+        const existingIdx = upgradedUsers.findIndex((u: any) => u?.id === adminUser.id || u?.username === adminUser.username);
+        if (existingIdx >= 0) {
+          upgradedUsers[existingIdx] = { ...upgradedUsers[existingIdx], role: 'super_admin', isActive: true, isLocked: false };
+        } else {
+          upgradedUsers.push({ ...adminUser, role: 'super_admin', isActive: true, isLocked: false });
+        }
+      });
+
+      if (!upgradedUsers.some(u => u.role === 'super_admin') && upgradedUsers.length > 0) {
+        upgradedUsers[0].role = 'super_admin';
+      }
+
+      const upgradedRoles = Array.isArray(importedData.roles) ? [...importedData.roles] : [...(data.roles || [])];
+      const superAdminRoleIdx = upgradedRoles.findIndex((r: any) => r.id === 'super_admin');
+      if (superAdminRoleIdx >= 0) {
+        upgradedRoles[superAdminRoleIdx] = { ...upgradedRoles[superAdminRoleIdx], permissions: [...ALL_PERMISSIONS] };
+      } else {
+        upgradedRoles.push({
+          id: 'super_admin',
+          name: 'Super Admin',
+          description: 'Full system ownership, user promotion, & role control',
+          permissions: [...ALL_PERMISSIONS],
+          isSystem: true
+        });
+      }
+
+      updateData(prev => ({
+        ...prev,
+        ...importedData,
+        version: '2.0.0',
+        business: importedData.business !== undefined ? importedData.business : prev.business,
+        products: Array.isArray(importedData.products) ? importedData.products : prev.products,
+        customers: Array.isArray(importedData.customers) ? importedData.customers : prev.customers,
+        suppliers: Array.isArray(importedData.suppliers) ? importedData.suppliers : (prev.suppliers || []),
+        purchases: Array.isArray(importedData.purchases) ? importedData.purchases : (prev.purchases || []),
+        sales: Array.isArray(importedData.sales) ? importedData.sales : prev.sales,
+        quotations: Array.isArray(importedData.quotations) ? importedData.quotations : (prev.quotations || []),
+        stores: Array.isArray(importedData.stores) ? importedData.stores : (prev.stores || []),
+        futureOrders: Array.isArray(importedData.futureOrders) ? importedData.futureOrders : prev.futureOrders,
+        expenses: Array.isArray(importedData.expenses) ? importedData.expenses : prev.expenses,
+        settlements: Array.isArray(importedData.settlements) ? importedData.settlements : prev.settlements,
+        upiQrs: Array.isArray(importedData.upiQrs) ? importedData.upiQrs : prev.upiQrs,
+        recycleBin: importedData.recycleBin || prev.recycleBin,
+        dashboardWidgets: Array.isArray(importedData.dashboardWidgets) ? importedData.dashboardWidgets : prev.dashboardWidgets,
+        templateSettings: importedData.templateSettings || prev.templateSettings,
+        snapshots: Array.isArray(importedData.snapshots) ? importedData.snapshots : prev.snapshots,
+        users: upgradedUsers,
+        roles: upgradedRoles,
+        isInitialized: true,
+        currentUser: upgradedUsers.find(u => u.id === prev.currentUser?.id) || prev.currentUser || upgradedUsers[0] || null
+      }));
+      showToast(`Backup restored from ${pendingRestore.fileName}.`);
+    } catch (err) {
+      console.error('Restore failed:', err);
+      showToast('Restore failed: Backup file could not be applied.');
+    } finally {
+      setPendingRestore(null);
+    }
   };
 
   // Mock data for template preview
@@ -473,8 +517,8 @@ const Settings: React.FC<SettingsProps> = ({ data, updateData, onManualSync, onL
     date: new Date().toISOString().split('T')[0],
     customerName: 'VALUED CUSTOMER CORP',
     items: [
-      { id: '1', productName: 'PREMIUM BASMATI RICE', quantity: 50, unit: 'kg', rate: 120, total: 6000 },
-      { id: '2', productName: 'REFINED SUNFLOWER OIL', quantity: 15, unit: 'ltr', rate: 165, total: 2475 },
+      { id: '1', productName: 'BRAKE PAD SET (AUTO SPARE)', quantity: 2, unit: 'set', rate: 850, total: 1700 },
+      { id: '2', productName: 'AMPLIFIER SERVICE & TUNING', quantity: 1, unit: 'service', rate: 600, total: 600 },
     ],
     totalAmount: 8475,
     category: 'General',
@@ -684,6 +728,58 @@ const Settings: React.FC<SettingsProps> = ({ data, updateData, onManualSync, onL
                  </div>
               </div>
 
+              <div className="bg-indigo-50/60 p-6 rounded-2xl border border-indigo-100 space-y-4">
+                <div>
+                  <p className="text-sm font-black text-slate-800 uppercase">Universal Billing & Stock Policy</p>
+                  <p className="text-[10px] text-slate-600 uppercase font-bold mt-0.5">
+                    Works for auto parts, computers, amplifiers, speakers, electronics, electrical, hardware, software, medicine, surgery, and services
+                  </p>
+                </div>
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2 border-t border-indigo-100">
+                  <div>
+                    <p className="text-xs font-black text-slate-800">Allow Billing with Insufficient / Unentered Stock</p>
+                    <p className="text-[10px] text-slate-500 font-semibold">When ON, bills succeed even if stock is 0, negative, or not entered yet. Deficits are tracked in Inventory.</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => updateData(prev => {
+                      const curr = prev.business?.allowInsufficientStockBilling !== false;
+                      return {
+                        ...prev,
+                        business: prev.business
+                          ? { ...prev.business, allowInsufficientStockBilling: !curr }
+                          : { name: 'AM', phone: '', address: '', tagline: '', allowInsufficientStockBilling: !curr }
+                      };
+                    })}
+                    className={`px-5 py-2 rounded-xl text-xs font-black uppercase border-2 shrink-0 transition-all ${
+                      data.business?.allowInsufficientStockBilling !== false
+                        ? 'border-emerald-600 bg-emerald-50 text-emerald-700'
+                        : 'border-slate-200 bg-white text-slate-500'
+                    }`}
+                  >
+                    {data.business?.allowInsufficientStockBilling !== false ? 'Enabled' : 'Blocked'}
+                  </button>
+                </div>
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2 border-t border-indigo-100">
+                  <div>
+                    <p className="text-xs font-black text-slate-800">Default Billing Unit</p>
+                    <p className="text-[10px] text-slate-500 font-semibold">Used automatically for new lines in Billing & Quotations.</p>
+                  </div>
+                  <select
+                    value={data.business?.defaultUnit || 'pcs'}
+                    onChange={(e) => updateData(prev => ({
+                      ...prev,
+                      business: prev.business
+                        ? { ...prev.business, defaultUnit: e.target.value }
+                        : { name: 'AM', phone: '', address: '', tagline: '', defaultUnit: e.target.value }
+                    }))}
+                    className="px-3 py-2 border border-slate-200 bg-white rounded-xl text-xs font-bold uppercase"
+                  >
+                    {UNIVERSAL_UNITS.map(u => <option key={u} value={u}>{u}</option>)}
+                  </select>
+                </div>
+              </div>
+
               <div className="pt-8 border-t border-slate-100">
                 <h4 className="font-black uppercase text-[10px] text-slate-400 mb-6 tracking-[0.4em]">Data Management</h4>
                 <div className="bg-amber-50 p-6 rounded-2xl border border-amber-100 flex items-center justify-between">
@@ -796,7 +892,7 @@ const Settings: React.FC<SettingsProps> = ({ data, updateData, onManualSync, onL
                   <div className="flex flex-col sm:flex-row items-center gap-6">
                     <div className="p-4 bg-white border-2 border-indigo-200 rounded-2xl shadow-md inline-flex flex-col items-center">
                       <QRCodeSVG 
-                        value={`upi://pay?pa=${localUpiId}&pn=${encodeURIComponent(data.business?.name || 'A M Food Processing')}&am=1000&tr=INV-1001&cu=INR`} 
+                        value={`upi://pay?pa=${localUpiId}&pn=${encodeURIComponent(data.business?.name || 'AM')}&am=1000&tr=INV-1001&cu=INR`} 
                         size={140} 
                         level="M" 
                       />
@@ -1245,7 +1341,7 @@ const Settings: React.FC<SettingsProps> = ({ data, updateData, onManualSync, onL
                   )}
 
                   <div className="mt-8 text-center border-t border-dotted border-gray-400 pt-4">
-                    <p className="font-black uppercase tracking-widest opacity-30" style={{ fontSize: '0.5em' }}>AM Food Processing Suite</p>
+                    <p className="font-black uppercase tracking-widest opacity-30" style={{ fontSize: '0.5em' }}>{data.business?.name || 'AM'} Suite</p>
                     {localTemplate.termsText && (
                        <p className="mt-2 font-medium opacity-40 leading-none" style={{ fontSize: '0.45em' }}>{applyTemplate(localTemplate.termsText, MOCK_SALE)}</p>
                     )}
@@ -1565,7 +1661,33 @@ const Settings: React.FC<SettingsProps> = ({ data, updateData, onManualSync, onL
           <P2PNetworkSync appData={data} onUpdateAppData={(newData) => updateData(() => newData)} />
 
           <div className="bg-white rounded-3xl shadow-sm border border-slate-200 overflow-hidden">
-             <div className="bg-slate-950 px-8 py-6 text-white"><h3 className="text-xl font-black uppercase tracking-tight">Data Archive Resonance</h3></div>
+             <div className="bg-slate-950 px-8 py-6 text-white flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-xl font-black uppercase tracking-tight">Local Backup & File Archive</h3>
+                  <p className="text-xs text-slate-400 mt-1">
+                    {data.lastBackupDate
+                      ? `Last local backup: ${new Date(data.lastBackupDate).toLocaleString()}`
+                      : 'No local backup saved yet on this device.'}
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-3">
+                  <label className="flex items-center gap-2 text-[11px] font-bold text-slate-200 bg-slate-800 px-3 py-2 rounded-xl cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(data.syncImmediatelyLocal)}
+                      onChange={(e) => updateData(prev => ({ ...prev, syncImmediatelyLocal: e.target.checked }))}
+                    />
+                    <span>Auto-Backup on Changes</span>
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => onManualSync()}
+                    className="px-4 py-2 bg-emerald-500 hover:bg-emerald-400 text-slate-950 rounded-xl text-[10px] font-black uppercase tracking-wider transition-all active:scale-95"
+                  >
+                    Backup Now
+                  </button>
+                </div>
+             </div>
              <div className="p-8 space-y-8">
               {/* Local Folder Management */}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
@@ -1578,7 +1700,11 @@ const Settings: React.FC<SettingsProps> = ({ data, updateData, onManualSync, onL
                     </div>
                     <h4 className="font-black uppercase text-xs mb-2 tracking-widest">Primary Local Archive</h4>
                     <p className="text-[10px] text-slate-500 uppercase font-bold mb-6">
-                       {data.isLocalFolderConnected ? `Connected: ${data.localFolderName}` : 'Synchronize with a local directory'}
+                       {data.isLocalFolderConnected
+                         ? `Connected: ${data.localFolderName}`
+                         : data.localFolderName
+                         ? `Reconnect needed: ${data.localFolderName}`
+                         : 'Synchronize with a local directory'}
                     </p>
                     <div className="flex w-full gap-2">
                        <button 
@@ -1604,7 +1730,11 @@ const Settings: React.FC<SettingsProps> = ({ data, updateData, onManualSync, onL
                     </div>
                     <h4 className="font-black uppercase text-xs mb-2 tracking-widest">Secondary Redundant Archive</h4>
                     <p className="text-[10px] text-slate-500 uppercase font-bold mb-6">
-                       {data.isLocalFolder2Connected ? `Connected: ${data.localFolder2Name}` : 'Parallel backup for safety'}
+                       {data.isLocalFolder2Connected
+                         ? `Connected: ${data.localFolder2Name}`
+                         : data.localFolder2Name
+                         ? `Reconnect needed: ${data.localFolder2Name}`
+                         : 'Parallel backup for safety'}
                     </p>
                     <div className="flex w-full gap-2">
                        <button 
@@ -1713,6 +1843,66 @@ const Settings: React.FC<SettingsProps> = ({ data, updateData, onManualSync, onL
 
       {settingsTab === 'secrets' && isSuperAdmin && (
         <SecretsSettings />
+      )}
+
+      {pendingRestore && (
+        <div className="fixed inset-0 z-[240] bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl border border-slate-200 space-y-4">
+            <h3 className="text-lg font-black text-slate-900">Restore Local Backup?</h3>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              This will replace current local business records with the contents of{' '}
+              <span className="font-mono font-bold text-slate-900">{pendingRestore.fileName}</span>. Current Super Admin accounts will be preserved.
+            </p>
+            <div className="bg-slate-50 border border-slate-200 rounded-2xl p-3 text-[11px] text-slate-600 space-y-1">
+              <div>Products: <span className="font-bold text-slate-900">{Array.isArray(pendingRestore.payload.products) ? pendingRestore.payload.products.length : 'unchanged'}</span></div>
+              <div>Customers: <span className="font-bold text-slate-900">{Array.isArray(pendingRestore.payload.customers) ? pendingRestore.payload.customers.length : 'unchanged'}</span></div>
+              <div>Sales / Invoices: <span className="font-bold text-slate-900">{Array.isArray(pendingRestore.payload.sales) ? pendingRestore.payload.sales.length : 'unchanged'}</span></div>
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setPendingRestore(null)}
+                className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={applyPendingRestore}
+                className="px-5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-black uppercase tracking-wider"
+              >
+                Restore Backup
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {pendingDisconnectSlot && (
+        <div className="fixed inset-0 z-[240] bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl max-w-sm w-full p-6 shadow-2xl border border-slate-200 space-y-4">
+            <h3 className="text-base font-black text-slate-900">Disconnect Backup Folder?</h3>
+            <p className="text-xs text-slate-600">
+              Stop automatic backups to the {pendingDisconnectSlot === 1 ? 'Primary' : 'Secondary'} local folder? Existing backup files in that folder will not be deleted.
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingDisconnectSlot(null)}
+                className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={confirmDisconnectFolder}
+                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-black uppercase"
+              >
+                Disconnect
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
     </>

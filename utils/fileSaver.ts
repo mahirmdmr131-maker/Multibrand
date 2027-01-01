@@ -64,19 +64,21 @@ export const saveOrDownloadBlob = async (filename: string, blob: Blob) => {
       return;
     }
 
-    // 2. Navigator Share API (Mobile Browsers & Android)
-    if (navigator.share) {
+    // 2. Navigator Share API (Mobile / Touch Devices only so desktop downloads directly)
+    const isMobileBrowser = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent || '');
+    if (isMobileBrowser && navigator.share) {
       try {
         const file = new File([blob], filename, { type: blob.type });
         if (navigator.canShare && navigator.canShare({ files: [file] })) {
           await navigator.share({
             files: [file],
             title: filename,
-            text: `AM Food Processing - ${filename}`
+            text: `AM - ${filename}`
           });
           return;
         }
-      } catch (e) {
+      } catch (e: any) {
+        if (e?.name === 'AbortError') return;
         console.log('Navigator file share skipped, falling back to download');
       }
     }
@@ -86,20 +88,20 @@ export const saveOrDownloadBlob = async (filename: string, blob: Blob) => {
     const a = document.createElement('a');
     a.href = url;
     a.download = filename;
-    a.target = '_blank';
+    a.style.display = 'none';
     document.body.appendChild(a);
     a.click();
-    
+
     setTimeout(() => {
       if (document.body.contains(a)) {
         document.body.removeChild(a);
       }
       URL.revokeObjectURL(url);
-    }, 1000);
-    
+    }, 5000);
+
   } catch (err) {
     console.error('File saving failed:', err);
-    alert(`Could not automatically save file. Please check permissions or share manually.`);
+    throw err;
   }
 };
 

@@ -46,8 +46,8 @@ const AIAssistant: React.FC<AIAssistantProps> = ({ data }) => {
         You are the "A M Food Executive AI Consultant" powered by NVIDIA AI, a world-class enterprise business analyst.
         Your tone is professional, strategic, and highly data-driven.
         
-        Current Business Intelligence Context for A M Food Processing:
-        - Enterprise Name: ${data.business?.name || 'A M Food Processing'}
+        Current Business Intelligence Context for ${data.business?.name || 'AM'}:
+        - Enterprise Name: ${data.business?.name || 'AM'}
         - Financial Health:
             * Lifetime Gross Revenue: ₹${totalSales.toLocaleString()}
             * Total Operational Expenses: ₹${totalExpenses.toLocaleString()}
@@ -68,7 +68,7 @@ const AIAssistant: React.FC<AIAssistantProps> = ({ data }) => {
         2. If inventory is low, suggest immediate restocking strategies.
         3. Be concise. Use bullet points for data breakdowns.
         4. Provide direct, helpful insights without repeating internal thought processes.
-        5. If technical data is missing, offer high-level food processing industry advice.
+        5. If technical data is missing, offer high-level business operations advice.
       `;
 
       const apiMessages = messages.map(m => ({
@@ -79,9 +79,9 @@ const AIAssistant: React.FC<AIAssistantProps> = ({ data }) => {
       let responseText = '';
 
       // Resolve live server proxy URL (works in browser, Android Capacitor, and Desktop)
-      const baseUrl = typeof window !== 'undefined' && window.location.origin.includes('http') && !window.location.origin.includes('localhost') && !window.location.origin.includes('capacitor')
-        ? '' 
-        : (import.meta.env.VITE_API_URL || 'https://ais-dev-gxzqxvukjx4zu2lkzl4mjm-651819170805.asia-southeast1.run.app');
+      const baseUrl = typeof window !== 'undefined' && /^https?:\/\//i.test(window.location.origin) && !window.location.origin.includes('capacitor')
+        ? ''
+        : (import.meta.env.VITE_API_URL || '');
 
       try {
         const response = await fetch(`${baseUrl}/api/nvidia/chat`, {

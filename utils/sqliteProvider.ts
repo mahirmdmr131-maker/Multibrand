@@ -1,16 +1,19 @@
+/// <reference types="vite/client" />
 import initSqlJs, { Database, SqlJsStatic } from 'sql.js';
+import sqlWasmUrl from 'sql.js/dist/sql-wasm.wasm?url';
 
 class SQLiteProvider {
   private db: Database | null = null;
   private SQL: SqlJsStatic | null = null;
   private isInitialized = false;
+  private initFailed = false;
 
   async init(): Promise<void> {
-    if (this.isInitialized) return;
+    if (this.isInitialized || this.initFailed) return;
 
     try {
       this.SQL = await initSqlJs({
-        locateFile: file => `https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.14.2/${file}`
+        locateFile: () => sqlWasmUrl
       });
       
       // Try to load from local storage
@@ -29,9 +32,8 @@ class SQLiteProvider {
 
       this.isInitialized = true;
       this.initSchema();
-    } catch (err) {
-      console.error('Failed to initialize SQLite:', err);
-      throw err;
+    } catch {
+      this.initFailed = true;
     }
   }
 
@@ -60,7 +62,11 @@ class SQLiteProvider {
       binary += String.fromCharCode(bytes[i]);
     }
     const base64 = btoa(binary);
-    localStorage.setItem('sqlite_db_cache', base64);
+    try {
+      localStorage.setItem('sqlite_db_cache', base64);
+    } catch (err) {
+      console.warn('SQLite localStorage cache quota exceeded; relying on IndexedDB.', err);
+    }
   }
 
   // --- Generic Document API ---

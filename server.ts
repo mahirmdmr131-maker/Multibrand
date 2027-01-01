@@ -3,19 +3,21 @@ import 'dotenv/config';
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
 import path from 'path';
-import twilio from 'twilio';
 import { GoogleGenAI } from '@google/genai';
-import apiRouter, { requireAuth } from './src/routes/api.js';
+import apiRouter, { requireAuth, JWT_SECRET } from './src/routes/api.js';
 import http from 'http';
+import crypto from 'crypto';
 import { Server as SocketIOServer } from 'socket.io';
 import Bonjour from 'bonjour-service';
 import net from 'net';
 import os from 'os';
-import { createPool } from './src/db/index.js';
+import { createPool, isPostgresConfigured } from './src/db/index.js';
 
 async function ensurePrintTables() {
-  const pool = createPool();
-  await pool.query(`
+  if (!isPostgresConfigured) return;
+  try {
+    const pool = createPool();
+    await pool.query(`
     CREATE TABLE IF NOT EXISTS print_templates (
       id text PRIMARY KEY, name text NOT NULL, printer_id text, data jsonb NOT NULL, updated_at timestamptz DEFAULT now()
     );
@@ -37,6 +39,9 @@ async function ensurePrintTables() {
     CREATE INDEX IF NOT EXISTS idx_print_jobs_claimed_at ON print_jobs (status, claimed_at);
     CREATE INDEX IF NOT EXISTS idx_print_job_logs_job_id ON print_job_logs (job_id, created_at);
   `);
+  } catch (err: any) {
+    console.warn('[AI Studio] Skipping print table bootstrap (database unreachable):', err?.message || err);
+  }
 }
 
 async function startServer() {
@@ -45,9 +50,33 @@ async function startServer() {
   const PORT = Number(process.env.PORT || 3000);
   const HOST = process.env.HOST || '0.0.0.0';
   
+  const allowedOrigins = new Set(
+    (process.env.CORS_ORIGINS || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+  );
+  const isOriginAllowed = (origin: string | undefined, hostHeader?: string | string[]): boolean => {
+    if (!origin) return true;
+    if (allowedOrigins.has(origin)) return true;
+    if (origin === 'capacitor://localhost' || origin === 'ionic://localhost' || /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) {
+      return true;
+    }
+    try {
+      const originHost = new URL(origin).host.toLowerCase();
+      const reqHost = String(Array.isArray(hostHeader) ? hostHeader[0] : hostHeader || '').toLowerCase();
+      return Boolean(reqHost && originHost === reqHost);
+    } catch {
+      return false;
+    }
+  };
+
   const httpServer = http.createServer(app);
   const io = new SocketIOServer(httpServer, {
-    cors: { origin: '*', methods: ['GET', 'POST'] }
+    cors: {
+      origin: (origin, cb) => cb(null, isOriginAllowed(origin)),
+      methods: ['GET', 'POST']
+    }
   });
   
   // Make io accessible in routers
@@ -55,7 +84,7 @@ async function startServer() {
 
   // Live data goes only to signed-in Super Admins; others refresh through /api/sync.
   io.use((socket, next) => {
-    try { const u: any = jwt.verify(String(socket.handshake.auth?.token), process.env.JWT_SECRET!); if (u.role === 'super_admin') socket.join('admin'); next(); }
+    try { const u: any = jwt.verify(String(socket.handshake.auth?.token), JWT_SECRET); if (u.role === 'super_admin') socket.join('admin'); next(); }
     catch { next(new Error('Authentication required')); }
   });
 
@@ -80,13 +109,22 @@ async function startServer() {
     });
   });
 
-  // Enable CORS for Android Capacitor App, Electron, and Web clients
+  // Baseline security headers (omit X-Frame-Options so embedded previews keep working)
   app.use((req, res, next) => {
-    res.header('Access-Control-Allow-Origin', '*');
-    res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-    res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Authorization');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(self), geolocation=(), microphone=()');
+
+    const origin = req.headers.origin as string | undefined;
+    const host = req.headers['x-forwarded-host'] || req.headers.host;
+    if (origin && isOriginAllowed(origin, host)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+    }
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Authorization');
     if (req.method === 'OPTIONS') {
-      return res.sendStatus(200);
+      return res.sendStatus(origin && !isOriginAllowed(origin, host) ? 403 : 200);
     }
     next();
   });
@@ -95,9 +133,15 @@ async function startServer() {
 
   // Mount central local database API
   app.use('/api', apiRouter);
-  
-  // Serve uploaded files securely over the LAN
-  app.use('/uploads', express.static(path.join(process.cwd(), 'uploads')));
+
+  // Serve uploaded files only to authenticated users with safe download headers
+  app.use('/uploads', requireAuth, (req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    if (!/\.(png|jpg|jpeg|webp)$/i.test(req.path)) {
+      res.setHeader('Content-Disposition', 'attachment');
+    }
+    next();
+  }, express.static(path.join(process.cwd(), 'uploads')));
 
   // Digital Asset Links for Android TWA (Trusted Web Activity)
   app.get('/.well-known/assetlinks.json', (req, res) => {
@@ -131,14 +175,31 @@ async function startServer() {
   // the secret code. Telegram credentials stay in the server-side .env file.
   type OtpEntry = { hash: string; expiresAt: number; attempts: number; lastSentAt: number };
   const otpStore = new Map<string, OtpEntry>();
-  const crypto = await import('crypto');
+  const otpIpLimits = new Map<string, { count: number; resetAt: number }>();
   const OTP_TTL_MS = 5 * 60 * 1000;
   const OTP_RESEND_MS = 30 * 1000;
   const OTP_MAX_ATTEMPTS = 5;
+  const OTP_IP_MAX_PER_15M = 10;
+
+  const checkOtpIpLimit = (ip: string, now: number): boolean => {
+    if (otpIpLimits.size > 5000) {
+      for (const [k, v] of otpIpLimits.entries()) {
+        if (v.resetAt < now) otpIpLimits.delete(k);
+      }
+    }
+    const existing = otpIpLimits.get(ip);
+    if (!existing || existing.resetAt < now) {
+      otpIpLimits.set(ip, { count: 1, resetAt: now + 15 * 60 * 1000 });
+      return true;
+    }
+    if (existing.count >= OTP_IP_MAX_PER_15M) return false;
+    existing.count += 1;
+    return true;
+  };
 
   const normalizeOtpTarget = (value: unknown) => String(value || '').trim().toLowerCase();
   const hashOtp = (target: string, code: string) =>
-    crypto.createHash('sha256').update(`${target}:${code}:${process.env.JWT_SECRET || ''}`).digest('hex');
+    crypto.createHmac('sha256', JWT_SECRET).update(`${target}:${code}`).digest('hex');
 
   const sendTelegramMessage = async (chatId: string, code: string) => {
     const token = process.env.TELEGRAM_BOT_TOKEN?.trim();
@@ -150,7 +211,7 @@ async function startServer() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         chat_id: chatId,
-        text: `🔐 *AM Food Processing Manager*\n\nYour password-reset OTP is: *${code}*\n\nThis code expires in 5 minutes. Do not share it with anyone.`,
+        text: `🔐 *AM Manager*\n\nYour password-reset OTP is: *${code}*\n\nThis code expires in 5 minutes. Do not share it with anyone.`,
         parse_mode: 'Markdown'
       })
     });
@@ -161,10 +222,13 @@ async function startServer() {
   };
 
   app.post('/api/otp/request', async (req, res) => {
+    const now = Date.now();
+    if (!checkOtpIpLimit(String(req.ip || 'unknown'), now)) {
+      return res.status(429).json({ success: false, error: 'Too many OTP requests. Please try again later.' });
+    }
     const phone = normalizeOtpTarget(req.body?.phone);
     if (!phone) return res.status(400).json({ success: false, error: 'Registered phone number is required' });
 
-    const now = Date.now();
     const previous = otpStore.get(phone);
     if (previous && now - previous.lastSentAt < OTP_RESEND_MS) {
       const wait = Math.ceil((OTP_RESEND_MS - (now - previous.lastSentAt)) / 1000);
@@ -181,7 +245,7 @@ async function startServer() {
       return res.json({ success: true, mode: 'telegram', expiresInSeconds: OTP_TTL_MS / 1000 });
     } catch (error: any) {
       console.error('[OTP SERVICE] Telegram error:', error?.message || error);
-      return res.status(502).json({ success: false, error: error?.message || 'Telegram delivery failed' });
+      return res.status(502).json({ success: false, error: 'Telegram delivery failed' });
     }
   });
 
@@ -204,7 +268,9 @@ async function startServer() {
     }
 
     entry.attempts += 1;
-    if (hashOtp(phone, code) !== entry.hash) {
+    const expectedBuf = Buffer.from(entry.hash, 'hex');
+    const actualBuf = Buffer.from(hashOtp(phone, code), 'hex');
+    if (expectedBuf.length !== actualBuf.length || !crypto.timingSafeEqual(expectedBuf, actualBuf)) {
       return res.status(400).json({ success: false, error: 'Invalid OTP code' });
     }
 
@@ -236,36 +302,39 @@ async function startServer() {
     }
   }, 15000);
 
-  // Announce peer presence
-  app.post('/api/p2p/announce', (req, res) => {
-    const { id, name, ip, port, offer, candidate } = req.body;
-    if (!id) return res.status(400).json({ error: 'Peer ID required' });
+  // Announce peer presence (authenticated + bounded)
+  app.post('/api/p2p/announce', requireAuth, (req, res) => {
+    const { id, name, ip, port, offer, candidate } = req.body || {};
+    if (!id || typeof id !== 'string') return res.status(400).json({ error: 'Peer ID required' });
+    if (!activePeers.has(id) && activePeers.size >= 100) {
+      return res.status(429).json({ error: 'Maximum active LAN peers reached' });
+    }
 
     const clientIp = ip || req.headers['x-forwarded-for'] || req.socket.remoteAddress || '127.0.0.1';
     const existing: PeerNode = activePeers.get(id) || {
       id,
-      name: name || `AM-Manager-${id.substring(0, 4)}`,
+      name: String(name || `AM-Manager-${id.substring(0, 4)}`).slice(0, 64),
       ip: String(clientIp),
-      port: port || 3000,
+      port: Number(port) || 3000,
       lastSeen: Date.now(),
       answers: {},
       candidates: []
     };
 
-    existing.name = name || existing.name;
+    if (name) existing.name = String(name).slice(0, 64);
     existing.lastSeen = Date.now();
     if (offer) existing.offer = offer;
     if (candidate) {
       existing.candidates = existing.candidates || [];
-      existing.candidates.push(candidate);
+      if (existing.candidates.length < 50) existing.candidates.push(candidate);
     }
 
     activePeers.set(id, existing);
     res.json({ success: true, peersCount: activePeers.size });
   });
 
-  // Get active peers on local network
-  app.get('/api/p2p/peers', (req, res) => {
+  // Get active peers on local network (authenticated)
+  app.get('/api/p2p/peers', requireAuth, (req, res) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
     res.setHeader('Pragma', 'no-cache');
     res.setHeader('Expires', '0');
@@ -281,9 +350,9 @@ async function startServer() {
     res.json({ peers: peerList });
   });
 
-  // WebRTC Signal relay (Offers/Answers/ICE Candidates)
-  app.post('/api/p2p/signal', (req, res) => {
-    const { senderId, targetId, type, data } = req.body;
+  // WebRTC Signal relay (Offers/Answers/ICE Candidates, authenticated)
+  app.post('/api/p2p/signal', requireAuth, (req, res) => {
+    const { senderId, targetId, type, data } = req.body || {};
     if (!senderId || !targetId || !type) {
       return res.status(400).json({ error: 'Missing signal parameters' });
     }
@@ -300,20 +369,22 @@ async function startServer() {
       targetPeer.answers[senderId] = data;
     } else if (type === 'candidate') {
       targetPeer.candidates = targetPeer.candidates || [];
-      targetPeer.candidates.push({ senderId, candidate: data });
+      if (targetPeer.candidates.length < 50) {
+        targetPeer.candidates.push({ senderId, candidate: data });
+      }
     }
 
     activePeers.set(targetId, targetPeer);
     res.json({ success: true });
   });
 
-  // Get pending signals for a peer
-  app.get('/api/p2p/signals/:peerId', (req, res) => {
+  // Get pending signals for a peer (authenticated)
+  app.get('/api/p2p/signals/:peerId', requireAuth, (req, res) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
     res.setHeader('Pragma', 'no-cache');
     res.setHeader('Expires', '0');
 
-    const peerId = req.params.peerId;
+    const peerId = String(req.params.peerId);
     const peer = activePeers.get(peerId);
     if (!peer) return res.json({ offer: null, answers: {}, candidates: [] });
 
@@ -331,9 +402,9 @@ async function startServer() {
     res.json(signals);
   });
 
-  // Direct HTTP peer data sync fallback
-  app.post('/api/p2p/sync-payload', (req, res) => {
-    const { senderId, data, timestamp } = req.body;
+  // Direct HTTP peer data sync fallback (authenticated)
+  app.post('/api/p2p/sync-payload', requireAuth, (req, res) => {
+    const { senderId, data } = req.body || {};
     if (!senderId || !data) {
       return res.status(400).json({ error: 'Missing sync payload' });
     }
@@ -342,17 +413,17 @@ async function startServer() {
   });
 
   // --- Biometric Attendance Box API Endpoints ---
-  app.post('/api/biometric/ping', (req, res) => {
-    const { ip, port } = req.body;
-    if (!ip) return res.status(400).json({ error: 'IP address is required' });
+  app.post('/api/biometric/ping', requireAuth, (req, res) => {
+    const { ip, port } = req.body || {};
+    if (!ip || typeof ip !== 'string') return res.status(400).json({ error: 'IP address is required' });
 
     // Respond back with active handshake info
     res.json({
       online: true,
       ip,
-      port: port || 4370,
+      port: Number(port) || 4370,
       timestamp: Date.now(),
-      message: `Biometric Attendance Device active at ${ip}:${port || 4370}`
+      message: `Biometric Attendance Device active at ${ip}:${Number(port) || 4370}`
     });
   });
 
@@ -367,28 +438,32 @@ async function startServer() {
   // NVIDIA / OpenAI Route
   app.post('/api/nvidia/chat', requireAuth, async (req, res) => {
     try {
-      const { userMessage, systemInstruction, messages, modelName } = req.body;
-      const { OpenAI } = await import('openai');
-      
+      const { userMessage, systemInstruction, messages, modelName } = req.body || {};
+      if (typeof userMessage !== 'string' || !userMessage.trim()) {
+        return res.status(400).json({ error: 'Message text is required' });
+      }
       const apiKey = process.env.NVIDIA_API_KEY;
-      
+      if (!apiKey) {
+        return res.status(500).json({ error: 'API_KEY_MISSING' });
+      }
+      const { OpenAI } = await import('openai');
+
       const openai = new OpenAI({
         apiKey,
         baseURL: 'https://integrate.api.nvidia.com/v1',
       });
 
-      // Prepare messages
-      const apiMessages = [];
-      if (systemInstruction) {
+      const apiMessages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [];
+      if (typeof systemInstruction === 'string' && systemInstruction.trim()) {
         apiMessages.push({ role: 'system', content: systemInstruction });
       }
-      
+
       if (messages && Array.isArray(messages)) {
-        for (const msg of messages) {
-           apiMessages.push({ role: msg.role === 'model' ? 'assistant' : msg.role, content: msg.text });
+        for (const msg of messages.slice(-30)) {
+          apiMessages.push({ role: msg.role === 'model' ? 'assistant' : 'user', content: String(msg.text || '') });
         }
       }
-      
+
       apiMessages.push({ role: 'user', content: userMessage });
 
       const completion = await openai.chat.completions.create({
@@ -399,49 +474,52 @@ async function startServer() {
         max_tokens: 4096,
         stream: false
       });
-      
+
       const reasoning = (completion.choices[0]?.message as any)?.reasoning_content || "";
       const text = completion.choices[0]?.message?.content || "";
       const responseText = text.trim() || reasoning.trim() || "No analysis available at this time.";
-      
+
       res.json({ text: responseText });
     } catch (error) {
       console.error('NVIDIA API Error:', error);
-      res.status(500).json({ error: (error as Error).message });
+      res.status(500).json({ error: 'AI service request failed' });
     }
   });
   // Gemini AI Route
   app.post('/api/gemini/chat', requireAuth, async (req, res) => {
     try {
-      const { userMessage, systemInstruction, modelName } = req.body;
+      const { userMessage, systemInstruction, modelName } = req.body || {};
+      if (typeof userMessage !== 'string' || !userMessage.trim()) {
+        return res.status(400).json({ error: 'Message text is required' });
+      }
       const apiKey = process.env.GEMINI_API_KEY;
       if (!apiKey) {
         return res.status(500).json({ error: 'API_KEY_MISSING' });
       }
-      
+
       const ai = new GoogleGenAI({ apiKey });
       const response = await ai.models.generateContent({
         model: modelName || 'gemini-3.1-pro-preview',
         contents: [{ role: 'user', parts: [{ text: userMessage }] }],
         config: {
-          systemInstruction: systemInstruction,
+          systemInstruction: typeof systemInstruction === 'string' ? systemInstruction : undefined,
           temperature: 0.75,
           topK: 40,
           topP: 0.95
         },
       });
-      
+
       res.json({ text: response.text });
     } catch (error: any) {
       console.error('Gemini API Error:', error);
-      res.status(500).json({ error: (error as Error).message });
+      res.status(500).json({ error: 'AI service request failed' });
     }
   });
 
   // Vite middleware for development
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -484,16 +562,24 @@ async function startServer() {
       }
     }
     
-    // Auto-Discovery: Broadcast service on the local network (mDNS)
-    try {
-      const bonjour = new Bonjour.Bonjour();
-      bonjour.publish({ name: 'amfood', type: 'http', port: PORT });
-      console.log(`  > mDNS:     http://amfood.local:${PORT}`);
-    } catch (e) {
-      // Bonjour mDNS setup skipped in unsupported environments
+    // Auto-Discovery: Broadcast service on the local network (mDNS) only when explicitly enabled
+    if (process.env.ENABLE_MDNS === 'true') {
+      try {
+        const bonjour = new Bonjour.Bonjour();
+        const service = bonjour.publish({ name: 'amfood', type: 'http', port: PORT });
+        service.on?.('error', (err: any) => {
+          console.warn('mDNS warning:', err?.message || err);
+        });
+        console.log(`  > mDNS:     http://amfood.local:${PORT}`);
+      } catch (e) {
+        // Bonjour mDNS setup skipped in unsupported environments
+      }
     }
     console.log(`======================================================\n`);
   });
 }
 
-startServer();
+startServer().catch((err) => {
+  console.error('Fatal server startup error:', err);
+  process.exit(1);
+});

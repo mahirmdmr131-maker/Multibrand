@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { AppData, NavigationTab, BusinessInfo, AppTheme, User, Sale } from './types';
-import { loadData, saveData, loadDirectoryHandle, saveDirectoryHandle, clearDirectoryHandle } from './utils/storage';
+import { loadData, saveData, loadDirectoryHandle, saveDirectoryHandle, clearDirectoryHandle, sanitizeBackupData } from './utils/storage';
 import SplashScreen from './components/SplashScreen';
 import SetupScreen from './components/SetupScreen';
 import Login from './components/Login';
@@ -12,11 +12,13 @@ import { Inventory } from './components/Inventory';
 import { Purchases } from './components/Purchases';
 import { Manufacturing } from './components/Manufacturing';
 import Sales from './components/Sales';
+import Quotations from './components/Quotations';
 import FutureOrders from './components/FutureOrders'; 
 import Expenses from './components/Expenses';
 import Invoices from './components/Invoices';
 import Reports from './components/Reports';
 import BrandFinance from './components/BrandFinance';
+import BrandSettings from './components/BrandSettings';
 import Employees from './components/Employees';
 import AuditLogViewer from './components/AuditLogViewer';
 import { NetworkStatusBar } from './components/NetworkStatusBar';
@@ -25,6 +27,7 @@ import BarcodeManager from './components/BarcodeManager';
 import QualityControl from './components/QualityControl';
 import EquipmentManager from './components/EquipmentManager';
 import WarehouseManager from './components/WarehouseManager';
+import Stores from './components/Stores';
 import About from './components/About';
 import AIAssistant from './components/AIAssistant';
 import { IconDashboard, IconCustomers, IconProducts, IconSales, IconFutureOrders, IconExpenses, IconInvoices, IconReports, IconSettings, IconInfo, IconMenu, IconClose, IconEdit, IconSupplier, IconInventory, IconTruck, IconUser } from './components/Icons';
@@ -48,11 +51,12 @@ import {
   deleteEntityFromServer,
   testServerConnection,
   fetchInitialData,
-  subscribeToFullSync, subscribeToServerDataReset, resetTransactionalDataAsSuperAdmin, syncBusinessSettingsToServer, registerServerUser
+  subscribeToFullSync, subscribeToServerDataReset, resetTransactionalDataAsSuperAdmin, syncBusinessSettingsToServer, registerServerUser, hasAuthToken
 } from './services/apiService';
 import { account, isAppwriteEnabled } from './appwrite';
 import { hasPermission, hasModuleAccess, createAuditLog } from './utils/rbac';
 import { PermissionProvider } from './src/context/PermissionContext';
+import { BrandProvider, useBrands } from './src/context/BrandContext';
 
 let directoryHandle1: any = null;
 let directoryHandle2: any = null;
@@ -85,17 +89,50 @@ const ALL_SIDEBAR_ITEMS = [
     { id: NavigationTab.QualityControl, label: 'Quality Control', icon: <IconReports />, permission: 'manufacturing.view', shortcutHint: 'Ctrl+Shift+Q' },
   { id: NavigationTab.Equipment, label: 'Equipment', icon: <IconSettings />, permission: 'manufacturing.view', shortcutHint: 'Ctrl+Shift+T' },
   { id: NavigationTab.Warehouses, label: 'Storage Zones', icon: <IconInventory />, permission: 'inventory.view', shortcutHint: 'Ctrl+Shift+W' },
+  { id: NavigationTab.Stores, label: 'Stores', icon: <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M3 9l1-5h16l1 5M4 9v10a1 1 0 001 1h14a1 1 0 001-1V9M9 20v-6h6v6M3 9a3 3 0 006 0 3 3 0 006 0 3 3 0 006 0" /></svg>, permission: 'inventory.view' },
   { id: NavigationTab.Manufacturing, label: 'Manufacturing', icon: <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19.428 15.428a2 2 0 00-1.022-.547l-2.387-.477a6 6 0 00-3.86.517l-.318.158a6 6 0 01-3.86.517L6.05 15.21a2 2 0 00-1.806.547M8 4h8l-1 1v5.172a2 2 0 00.586 1.414l5 5c1.26 1.26.367 3.414-1.415 3.414H4.828c-1.782 0-2.674-2.154-1.414-3.414l5-5A2 2 0 009 10.172V5L8 4z" /></svg>, permission: 'manufacturing.view', shortcutHint: 'Ctrl+Shift+M' },
   { id: NavigationTab.Purchases, label: 'Purchases', icon: <IconTruck />, permission: 'purchases.view', shortcutHint: 'Ctrl+6' },
   { id: NavigationTab.Sales, label: 'Billing', icon: <IconSales />, permission: 'sales.view', shortcutHint: 'Ctrl+7' },
+  { id: NavigationTab.Quotations, label: 'Quotations', icon: <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" /></svg>, permission: 'sales.view' },
   { id: NavigationTab.FutureOrders, label: 'Future Orders', icon: <IconFutureOrders />, permission: 'sales.view', shortcutHint: 'Ctrl+Shift+F' },
   { id: NavigationTab.Expenses, label: 'Expenses', icon: <IconExpenses />, permission: 'expenses.view', shortcutHint: 'Ctrl+Shift+E' },
   { id: NavigationTab.Invoices, label: 'Invoices', icon: <IconInvoices />, permission: 'sales.view', shortcutHint: 'Ctrl+8' },
   { id: NavigationTab.Employees, label: 'Employees', icon: <IconUser className="w-5 h-5" />, permission: 'employees.view', shortcutHint: 'Ctrl+Shift+L' },
   { id: NavigationTab.AuditLogs, label: 'Audit Logs', icon: <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-3 7h3m-3 4h3m-6-4h.01M9 16h.01" /></svg>, permission: 'audit.view', shortcutHint: 'Ctrl+Shift+U', adminOnly: true },
   { id: NavigationTab.Reports, label: 'Reports', icon: <IconReports />, permission: 'reports', shortcutHint: 'Ctrl+9', module: true },
+  { id: NavigationTab.Brands, label: 'Brands', icon: <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 21V5a2 2 0 00-2-2H7a2 2 0 00-2 2v16m14 0h2m-2 0h-5m-9 0H3m2 0h5M9 7h1m-1 4h1m4-4h1m-1 4h1m-5 10v-5a1 1 0 011-1h2a1 1 0 011 1v5m-4 0h4" /></svg>, permission: 'brands.manage', adminOnly: true, superAdminOnly: true },
+  { id: NavigationTab.BrandFinance, label: 'Brand Finance', icon: <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 8c-1.657 0-3 .895-3 2s1.343 2 3 2 3 .895 3 2-1.343 2-3 2m0-8c1.11 0 2.08.402 2.599 1M12 8V7m0 1v8m0 0v1m0-1c-1.11 0-2.08-.402-2.599-1M21 12a9 9 0 11-18 0 9 9 0 0118 0z" /></svg>, permission: 'finance.view', adminOnly: true, superAdminOnly: true },
   { id: NavigationTab.AIAssistant, label: 'AI Analyst', icon: <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 3v4M3 5h4M6 17v4m-2-2h4m5-16l2.286 6.857L21 12l-5.714 2.143L13 21l-2.286-6.857L5 12l5.714-2.143L13 3z" /></svg>, permission: 'ai.allow', shortcutHint: 'Ctrl+Shift+A' }
 ];
+
+const GlobalBrandSelector: React.FC = () => {
+  const { brands, selectedBrandId, activeBrand, setSelectedBrandId } = useBrands();
+  if (!brands || brands.length === 0) return null;
+  return (
+    <div className="hidden sm:flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-slate-50 border border-slate-200/80 shadow-2xs shrink-0">
+      {activeBrand?.config?.logo ? (
+        <img src={activeBrand.config.logo} alt={activeBrand.name} className="w-5 h-5 rounded object-contain bg-white border border-slate-200" />
+      ) : (
+        <span className="w-5 h-5 rounded bg-indigo-100 text-indigo-700 flex items-center justify-center text-[10px] font-black">
+          {activeBrand ? (activeBrand.config?.prefix || activeBrand.name.slice(0, 2)).slice(0, 2) : 'ALL'}
+        </span>
+      )}
+      <select
+        aria-label="Global brand selector"
+        value={selectedBrandId}
+        onChange={(e) => setSelectedBrandId(e.target.value)}
+        className="bg-transparent text-xs font-bold text-slate-700 outline-none cursor-pointer max-w-[160px]"
+      >
+        <option value="all">All Brands ({brands.length})</option>
+        {brands.map((b) => (
+          <option key={b.id} value={b.id}>
+            {b.name}
+          </option>
+        ))}
+      </select>
+    </div>
+  );
+};
 
 const DEFAULT_SIDEBAR_ORDER = ALL_SIDEBAR_ITEMS.map(i => i.id);
 
@@ -184,7 +221,15 @@ const App: React.FC = () => {
   const [secretSetup, setSecretSetup] = useState(false);
   const [isAuthReady, setIsAuthReady] = useState(false);
   const [isShortcutsModalOpen, setIsShortcutsModalOpen] = useState(false);
+  const [appNotice, setAppNotice] = useState<{ type: 'info' | 'error'; message: string } | null>(null);
   const dropdownRef = useRef<HTMLDivElement>(null);
+
+  const showNotice = useCallback((message: string, type: 'info' | 'error' = 'info') => {
+    setAppNotice({ message, type });
+    window.setTimeout(() => {
+      setAppNotice((cur) => (cur?.message === message ? null : cur));
+    }, 5000);
+  }, []);
   
   const [installPrompt, setInstallPrompt] = useState<any>(null);
 
@@ -467,6 +512,9 @@ const App: React.FC = () => {
         mergeArray('purchases', serverData.purchases);
         mergeArray('settlements', serverData.settlements);
         mergeArray('futureOrders', serverData.futureOrders);
+        mergeArray('brands', serverData.brands);
+        mergeArray('stockMovements', serverData.stockMovements);
+        mergeArray('auditLogs', serverData.auditLogs);
 
         return hasChanges ? updated : prev;
       });
@@ -534,7 +582,10 @@ const App: React.FC = () => {
           suppliers: syncedData.suppliers || prev.suppliers,
           purchases: syncedData.purchases || prev.purchases,
           settlements: syncedData.settlements || prev.settlements,
-          futureOrders: syncedData.futureOrders || prev.futureOrders
+          futureOrders: syncedData.futureOrders || prev.futureOrders,
+          brands: syncedData.brands || prev.brands,
+          stockMovements: syncedData.stockMovements || prev.stockMovements,
+          auditLogs: syncedData.auditLogs || prev.auditLogs
         }));
       }
     });
@@ -572,14 +623,14 @@ const App: React.FC = () => {
   useEffect(() => {
     const styleId = 'dynamic-theme-style';
     let styleTag = document.getElementById(styleId);
-    if (data.theme === 'dynamic' && data.logoThemeColor) {
+    if (data.theme === 'dynamic' && data.logoThemeColor && /^#[0-9a-fA-F]{3,8}$/.test(data.logoThemeColor.trim())) {
       if (!styleTag) {
         styleTag = document.createElement('style');
         styleTag.id = styleId;
         document.head.appendChild(styleTag);
       }
-      const primary = data.logoThemeColor;
-      styleTag.innerHTML = `
+      const primary = data.logoThemeColor.trim();
+      styleTag.textContent = `
         :root { --brand-primary: ${primary}; --brand-secondary: ${primary}; --brand-light: ${primary}20; }
         .bg-dynamic-primary { background-color: var(--brand-primary) !important; }
         .bg-dynamic-secondary { background-color: var(--brand-secondary) !important; }
@@ -595,17 +646,33 @@ const App: React.FC = () => {
         const handle1 = await loadDirectoryHandle('backup-folder-1');
         const handle2 = await loadDirectoryHandle('backup-folder-2');
         
-        let stateUpdates: Partial<AppData> = {};
+        const stateUpdates: Partial<AppData> = {};
         
-        if (handle1) directoryHandle1 = handle1;
-        else stateUpdates.isLocalFolderConnected = false;
-
-        if (handle2) directoryHandle2 = handle2;
-        else stateUpdates.isLocalFolder2Connected = false;
-
-        if (Object.keys(stateUpdates).length > 0) {
-          setData(prev => ({ ...prev, ...stateUpdates }));
+        if (handle1) {
+          directoryHandle1 = handle1;
+          const h1 = handle1 as any;
+          const perm1 = typeof h1.queryPermission === 'function'
+            ? await h1.queryPermission({ mode: 'readwrite' }).catch(() => 'prompt')
+            : 'granted';
+          stateUpdates.isLocalFolderConnected = perm1 === 'granted';
+          stateUpdates.localFolderName = handle1.name;
+        } else {
+          stateUpdates.isLocalFolderConnected = false;
         }
+
+        if (handle2) {
+          directoryHandle2 = handle2;
+          const h2 = handle2 as any;
+          const perm2 = typeof h2.queryPermission === 'function'
+            ? await h2.queryPermission({ mode: 'readwrite' }).catch(() => 'prompt')
+            : 'granted';
+          stateUpdates.isLocalFolder2Connected = perm2 === 'granted';
+          stateUpdates.localFolder2Name = handle2.name;
+        } else {
+          stateUpdates.isLocalFolder2Connected = false;
+        }
+
+        setData(prev => ({ ...prev, ...stateUpdates }));
       } catch (e) {
         console.error('Failed to restore file handles:', e);
       }
@@ -639,6 +706,7 @@ const App: React.FC = () => {
   }, [data.isDriveConnected, data.backupFolderName]);
 
   const handleLogout = useCallback(() => {
+    try { localStorage.removeItem('am_auth_token'); } catch {}
     setData(prev => {
       const user = prev.currentUser;
       const log = user ? createAuditLog(user, 'User Logout', 'Auth', `User ${user.username} logged out`) : null;
@@ -653,6 +721,16 @@ const App: React.FC = () => {
     setShowUserDropdown(false);
   }, []);
 
+  // Return cleanly to Login when server rejects a stale/expired JWT token (e.g. after server restart)
+  useEffect(() => {
+    const onAuthExpired = () => {
+      setData(prev => (prev.currentUser ? { ...prev, currentUser: null } : prev));
+      showNotice('Session expired. Please sign in again to sync with the server.', 'error');
+    };
+    window.addEventListener('am:auth-expired', onAuthExpired);
+    return () => window.removeEventListener('am:auth-expired', onAuthExpired);
+  }, [showNotice]);
+
   // Session Timeout Logic
   useEffect(() => {
     if (!data.currentUser || !data.autoLogoutMinutes || data.autoLogoutMinutes <= 0) return;
@@ -662,7 +740,7 @@ const App: React.FC = () => {
     const resetTimer = () => {
       clearTimeout(timeoutId);
       timeoutId = setTimeout(() => {
-        alert("Session timed out due to inactivity.");
+        showNotice("Session timed out due to inactivity.", 'error');
         handleLogout();
       }, data.autoLogoutMinutes! * 60 * 1000);
     };
@@ -687,45 +765,88 @@ const App: React.FC = () => {
     };
   }, [data.currentUser, data.autoLogoutMinutes, handleLogout]);
 
-  const handleLocalAutoBackup = useCallback(async (currentData: AppData) => {
+  const localBackupTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastHistoryWriteRef = useRef<number>(0);
+
+  const handleLocalAutoBackup = useCallback(async (currentData: AppData, options?: { forceHistory?: boolean }) => {
     const handles = [
-      { h: directoryHandle1, enabled: currentData.isLocalFolderConnected, name: 'Primary' },
-      { h: directoryHandle2, enabled: currentData.isLocalFolder2Connected, name: 'Secondary' }
+      { h: directoryHandle1, enabled: currentData.isLocalFolderConnected, name: 'Primary', slot: 1 as const },
+      { h: directoryHandle2, enabled: currentData.isLocalFolder2Connected, name: 'Secondary', slot: 2 as const }
     ];
     
     let backedUp = false;
+    let permissionLost = false;
+    const safeJson = JSON.stringify(sanitizeBackupData(currentData), null, 2);
+    const shouldWriteHistory = Boolean(options?.forceHistory) || (Date.now() - lastHistoryWriteRef.current > 5 * 60 * 1000);
+
     for (const item of handles) {
       if (!item.h || !item.enabled) continue;
       try {
+        if (typeof item.h.queryPermission === 'function') {
+          const perm = await item.h.queryPermission({ mode: 'readwrite' });
+          if (perm !== 'granted') {
+            permissionLost = true;
+            setData(prev => item.slot === 1
+              ? { ...prev, isLocalFolderConnected: false }
+              : { ...prev, isLocalFolder2Connected: false }
+            );
+            continue;
+          }
+        }
+
         const now = new Date();
         const dateStr = now.toISOString().split('T')[0];
         const timeStr = now.toTimeString().split(' ')[0].replace(/:/g, '-');
-        
-        // 1. Write Timestamped Backup (History)
-        const fileNameHistory = `AM_Food_Backup_${dateStr}_${timeStr}.mars`;
-        const fileHandleHistory = await item.h.getFileHandle(fileNameHistory, { create: true });
-        const writableHistory = await fileHandleHistory.createWritable();
-        await writableHistory.write(JSON.stringify(currentData, null, 2));
-        await writableHistory.close();
 
-        // 2. Write Latest Backup (Overwrite for easy access)
-        const fileNameLatest = `AM_Food_Backup_LATEST.mars`;
+        // 1. Always update Latest Backup (single overwritten snapshot)
+        const fileNameLatest = `AM_Backup_LATEST.mars`;
         const fileHandleLatest = await item.h.getFileHandle(fileNameLatest, { create: true });
         const writableLatest = await fileHandleLatest.createWritable();
-        await writableLatest.write(JSON.stringify(currentData, null, 2));
+        await writableLatest.write(safeJson);
         await writableLatest.close();
 
+        // 2. Write timestamped history snapshot on manual backup or at most every 5 minutes
+        if (shouldWriteHistory) {
+          const fileNameHistory = `AM_Backup_${dateStr}_${timeStr}.mars`;
+          const fileHandleHistory = await item.h.getFileHandle(fileNameHistory, { create: true });
+          const writableHistory = await fileHandleHistory.createWritable();
+          await writableHistory.write(safeJson);
+          await writableHistory.close();
+        }
+
         backedUp = true;
-        console.log(`Backup successful to ${item.name} folder: ${fileNameHistory}`);
       } catch (error: any) { 
         console.error(`Local backup failed for ${item.name} folder:`, error);
-        if (error.name === 'NotAllowedError') {
-          console.warn(`Permission lost for ${item.name} folder. Please re-select in settings.`);
+        if (error?.name === 'NotAllowedError') {
+          permissionLost = true;
+          setData(prev => item.slot === 1
+            ? { ...prev, isLocalFolderConnected: false }
+            : { ...prev, isLocalFolder2Connected: false }
+          );
         }
       }
     }
-    return backedUp;
+
+    if (backedUp) {
+      if (shouldWriteHistory) lastHistoryWriteRef.current = Date.now();
+      const stamp = new Date().toISOString();
+      setData(prev => ({ ...prev, lastBackupDate: stamp }));
+    }
+    return { backedUp, permissionLost };
   }, []);
+
+  // Debounced auto-backup on data changes (keeps UI responsive & avoids file spam)
+  useEffect(() => {
+    if (!data.isInitialized || !data.syncImmediatelyLocal) return;
+    if (!data.isLocalFolderConnected && !data.isLocalFolder2Connected) return;
+    if (localBackupTimerRef.current) clearTimeout(localBackupTimerRef.current);
+    localBackupTimerRef.current = setTimeout(() => {
+      handleLocalAutoBackup(data);
+    }, 15000);
+    return () => {
+      if (localBackupTimerRef.current) clearTimeout(localBackupTimerRef.current);
+    };
+  }, [data.products, data.customers, data.sales, data.quotations, data.expenses, data.purchases, data.suppliers, data.settlements, data.futureOrders, data.stores, data.business, data.isInitialized, data.syncImmediatelyLocal, data.isLocalFolderConnected, data.isLocalFolder2Connected, handleLocalAutoBackup]);
 
   useEffect(() => {
     if (!data.isInitialized) return;
@@ -768,15 +889,11 @@ const App: React.FC = () => {
   useEffect(() => { saveData(data); }, [data]);
 
   const handleSetupComplete = async (business: BusinessInfo, admin: User, recoveryCode: string) => {
-    try {
-      const registration = await registerServerUser({ ...admin, password: admin.passwordHash });
-      const serverAdmin = registration.user as User;
-      await syncBusinessSettingsToServer(business, { recoveryCode });
-      setSecretSetup(false);
-      setData(prev => ({ ...prev, business, users: [serverAdmin], currentUser: serverAdmin, adminRecoveryCode: '', roles: prev.roles || [], isInitialized: true }));
-    } catch (error: any) {
-      alert(`PostgreSQL setup failed: ${error?.message || 'Unable to create the Super Admin'}. Check the database connection and try again.`);
-    }
+    const registration = await registerServerUser({ ...admin, password: admin.passwordHash });
+    const serverAdmin = { ...(registration.user as User), id: String(registration.user.id) };
+    await syncBusinessSettingsToServer(business, { recoveryCode });
+    setSecretSetup(false);
+    setData(prev => ({ ...prev, business, users: [serverAdmin], currentUser: serverAdmin, adminRecoveryCode: '', roles: prev.roles || [], isInitialized: true }));
   };
 
   const handleLogin = (user: User) => {
@@ -785,10 +902,24 @@ const App: React.FC = () => {
   };
 
   const handleManualSync = async () => {
-    await handleLocalAutoBackup(data);
-    if (data.isDriveConnected) await uploadToDrive(data, data.backupFolderName);
-    if (data.isOneDriveConnected) await uploadToOneDrive(data, data.backupFolderName);
-    alert('Synchronization complete.');
+    const hasLocal = data.isLocalFolderConnected || data.isLocalFolder2Connected;
+    const localRes = hasLocal ? await handleLocalAutoBackup(data, { forceHistory: true }) : { backedUp: false, permissionLost: false };
+    let cloudDone = false;
+    if (data.isDriveConnected && hasAccessToken()) {
+      await uploadToDrive(data, data.backupFolderName);
+      cloudDone = true;
+    }
+    if (data.isOneDriveConnected) {
+      await uploadToOneDrive(data, data.backupFolderName);
+      cloudDone = true;
+    }
+    if (localRes.permissionLost) {
+      showNotice('Local backup folder permission expired. Please reconnect the folder in Settings.', 'error');
+    } else if (localRes.backedUp || cloudDone) {
+      showNotice(localRes.backedUp ? 'Local backup saved successfully.' : 'Cloud backup synced successfully.');
+    } else {
+      showNotice('No backup folder connected. Use Export Data File (.MARS) in Settings → Sync.', 'error');
+    }
   };
 
   const handleUpdateData = (updater: ((prev: AppData) => AppData) | Partial<AppData>) => {
@@ -833,35 +964,45 @@ const App: React.FC = () => {
         { key: 'roles', syncAppwrite: syncRoleToServer },
       ] as const;
 
-      syncCollections.forEach(({ key, syncAppwrite }) => {
-        const nextArr = ((next as any)[key] as any[]) || [];
-        const prevArr = ((prev as any)[key] as any[]) || [];
+      if (hasAuthToken()) {
+        syncCollections.forEach(({ key, syncAppwrite }) => {
+          const nextArr = ((next as any)[key] as any[]) || [];
+          const prevArr = ((prev as any)[key] as any[]) || [];
 
-        if (nextArr !== prevArr) {
-          nextArr.forEach(item => {
-            const oldItem = prevArr.find(p => p.id === item.id);
-            if (!oldItem || JSON.stringify(oldItem) !== JSON.stringify(item)) {
-              syncAppwrite(item).catch((e: any) => alert(`NOT SAVED on server (${key}): ${e.message}\nReload and check before continuing.`));
-            }
-          });
-          prevArr.forEach(oldItem => {
-            if (!nextArr.find(item => item.id === oldItem.id)) {
-              deleteEntityFromServer(key, oldItem.id).catch((e: any) => alert(`NOT DELETED on server (${key}): ${e.message}`));
+          if (nextArr !== prevArr) {
+            nextArr.forEach(item => {
+              const oldItem = prevArr.find(p => p.id === item.id);
+              if (!oldItem || JSON.stringify(oldItem) !== JSON.stringify(item)) {
+                syncAppwrite(item).catch((e: any) => {
+                  if (!e?.isAuthError) showNotice(`NOT SAVED on server (${key}): ${e.message}`, 'error');
+                });
+              }
+            });
+            prevArr.forEach(oldItem => {
+              if (!nextArr.find(item => item.id === oldItem.id)) {
+                deleteEntityFromServer(key, oldItem.id).catch((e: any) => {
+                  if (!e?.isAuthError) showNotice(`NOT DELETED on server (${key}): ${e.message}`, 'error');
+                });
+              }
+            });
+          }
+        });
+
+        // Central PostgreSQL configuration sync (business profile/logo and roles).
+        if (next.business && JSON.stringify(next.business) !== JSON.stringify(prev.business)) {
+          syncBusinessSettingsToServer(next.business).catch((err: any) => {
+            if (!err?.isAuthError) {
+              console.warn('Business settings sync warning:', err?.message || err);
+              showNotice(`Business settings could not sync to server: ${err?.message || 'Unknown error'}`, 'error');
             }
           });
         }
-      });
-
-      // Central PostgreSQL configuration sync (business profile/logo and roles).
-      if (next.business && JSON.stringify(next.business) !== JSON.stringify(prev.business)) {
-        syncBusinessSettingsToServer(next.business).catch(err => console.error('PostgreSQL business settings sync failed:', err));
       }
 
       // Notify Drive background sync service about new/updated records
       // External drive background synchronization disabled.
 
       if (next.syncImmediatelyLocal) {
-        handleLocalAutoBackup(next);
         if (next.isDriveConnected && hasAccessToken()) uploadToDrive(next, next.backupFolderName);
         if (next.isOneDriveConnected) uploadToOneDrive(next, next.backupFolderName);
       }
@@ -960,6 +1101,37 @@ const App: React.FC = () => {
         return hasPermission(user, roles, 'purchases.view') ? <Purchases data={data} updateData={handleUpdateData} /> : <AccessRestricted />;
       case NavigationTab.Sales:
         return hasPermission(user, roles, 'sales.view') ? <Sales data={data} updateData={handleUpdateData} onNavigateToInvoices={() => { setSelectedInvoicingSale(null); handleSetTab(NavigationTab.Invoices); }} initialSaleToDuplicate={saleToDuplicate} onClearDuplicate={() => setSaleToDuplicate(null)} /> : <AccessRestricted />;
+      case NavigationTab.Quotations:
+        return hasPermission(user, roles, 'sales.view') ? (
+          <Quotations
+            data={data}
+            updateData={handleUpdateData}
+            onConvertToBill={(q) => {
+              const draftSale: Sale = {
+                id: crypto.randomUUID(),
+                brandId: q.brandId,
+                businessSnapshot: q.businessSnapshot,
+                invoiceNumber: '',
+                date: new Date().toISOString().split('T')[0],
+                customerId: q.customerId,
+                customerName: q.customerName,
+                customerContact: q.customerContact,
+                items: q.items.map((it) => ({ ...it })),
+                subTotal: q.subTotal,
+                discountAmount: q.discountAmount,
+                taxAmount: q.taxAmount,
+                totalAmount: q.totalAmount,
+                category: 'General',
+                createdBy: data.currentUser?.id || 'System',
+                paymentMethod: 'Cash',
+              };
+              setSaleToDuplicate(draftSale);
+              handleSetTab(NavigationTab.Sales);
+            }}
+          />
+        ) : (
+          <AccessRestricted />
+        );
       case NavigationTab.FutureOrders:
         return hasPermission(user, roles, 'sales.view') ? <FutureOrders data={data} updateData={handleUpdateData} /> : <AccessRestricted />;
       case NavigationTab.Expenses:
@@ -967,7 +1139,23 @@ const App: React.FC = () => {
       case NavigationTab.Invoices:
         return hasPermission(user, roles, 'sales.view') ? <Invoices data={data} updateData={handleUpdateData} initialSale={selectedInvoicingSale} onResetInitialSale={() => setSelectedInvoicingSale(null)} onDuplicate={(sale) => { setSaleToDuplicate(sale); handleSetTab(NavigationTab.Sales); }} /> : <AccessRestricted />;
       case NavigationTab.Reports:
-        return hasModuleAccess(user, roles, 'reports') ? <><Reports data={data} /><BrandFinance /></> : <AccessRestricted />;
+        return hasModuleAccess(user, roles, 'reports') ? <Reports data={data} /> : <AccessRestricted />;
+      case NavigationTab.Brands:
+        return isSuperAdmin ? (
+          <BrandSettings
+            onSaved={() => {
+              fetchInitialData()
+                .then((sd) => {
+                  if (sd?.brands) setData((prev) => ({ ...prev, brands: sd.brands }));
+                })
+                .catch(() => {});
+            }}
+          />
+        ) : (
+          <AccessRestricted />
+        );
+      case NavigationTab.BrandFinance:
+        return isSuperAdmin ? <BrandFinance /> : <AccessRestricted />;
       case NavigationTab.Employees:
         return hasPermission(user, roles, 'employees.view') ? <Employees data={data} updateData={handleUpdateData} /> : <AccessRestricted />;
       case NavigationTab.AuditLogs:
@@ -978,6 +1166,8 @@ const App: React.FC = () => {
         return hasPermission(user, roles, 'manufacturing.view') ? <EquipmentManager data={data} updateData={handleUpdateData} /> : <AccessRestricted />;
       case NavigationTab.Warehouses:
         return hasPermission(user, roles, 'inventory.view') ? <WarehouseManager data={data} updateData={handleUpdateData} /> : <AccessRestricted />;
+      case NavigationTab.Stores:
+        return hasPermission(user, roles, 'inventory.view') ? <Stores data={data} updateData={handleUpdateData} /> : <AccessRestricted />;
       case NavigationTab.QualityControl:
         return hasPermission(user, roles, 'manufacturing.view') ? <QualityControl data={data} updateData={handleUpdateData} /> : <AccessRestricted />;
       case NavigationTab.BarcodeManager:
@@ -995,13 +1185,20 @@ const App: React.FC = () => {
 
   return (
     <PermissionProvider user={data.currentUser} roles={rolesList}>
+      <BrandProvider
+        isAuthenticated={!!data.currentUser}
+        externalBrands={data.brands}
+        onBrandsLoaded={(loadedBrands) =>
+          setData((prev) => (JSON.stringify(prev.brands) === JSON.stringify(loadedBrands) ? prev : { ...prev, brands: loadedBrands }))
+        }
+      >
       <div className={`min-h-screen pb-0 ${isSidebarCollapsed ? 'md:pl-0' : 'md:pl-64'} transition-all duration-300 flex flex-col bg-slate-50 print:min-h-0 print:h-auto`}>
         {/* Main Sidebar (Drawer on Mobile) */}
       <aside className={`fixed inset-y-0 left-0 z-[50] w-64 ${themeColors.primary} text-white flex flex-col p-6 transform transition-transform duration-300 ease-in-out ${isMobileMenuOpen ? 'translate-x-0' : '-translate-x-full'} ${isSidebarCollapsed ? 'md:-translate-x-full' : 'md:translate-x-0'} overflow-y-auto no-print`}>
         <div className="flex items-center justify-between mb-10 group relative">
           <div className="flex items-center space-x-3 min-w-0">
-            {data.business?.logo ? <img src={data.business.logo} alt="Logo" className="w-10 h-10 rounded bg-white p-1 shrink-0" /> : <div className="w-10 h-10 rounded bg-white/20 flex items-center justify-center font-bold shrink-0">AM</div>}
-            <h1 className="text-lg font-bold truncate">AM Food Manager</h1>
+            {data.business?.logo ? <img src={data.business.logo} alt={data.business?.name || 'AM'} className="w-10 h-10 rounded bg-white p-1 shrink-0 object-contain" /> : <div className="w-10 h-10 rounded bg-white/20 flex items-center justify-center font-bold shrink-0">AM</div>}
+            <h1 className="text-lg font-bold truncate">{data.business?.name || 'AM'}</h1>
           </div>
           <div className="flex shrink-0">
             <button onClick={() => setIsSidebarEditorOpen(true)} className="p-1.5 hover:bg-white/10 rounded-lg transition-colors text-white/50 hover:text-white md:opacity-0 md:group-hover:opacity-100 focus:opacity-100" title="Edit Sidebar Order">
@@ -1022,7 +1219,9 @@ const App: React.FC = () => {
             
             // Check permissions
             let hasAccess = false;
-            if (item.adminOnly) {
+            if ((item as any).superAdminOnly) {
+              hasAccess = isSuperAdmin;
+            } else if (item.adminOnly) {
               hasAccess = hasPermission(data.currentUser, rolesList, item.permission as any) || isAdmin;
             } else if (item.module) {
               hasAccess = hasModuleAccess(data.currentUser, rolesList, item.permission as any);
@@ -1096,6 +1295,7 @@ const App: React.FC = () => {
         <GlobalSearch data={data} onNavigate={handleGlobalNavigate} />
 
         <div className="flex items-center space-x-2">
+          <GlobalBrandSelector />
           {installPrompt && (
             <button 
               onClick={handleInstallClick}
@@ -1177,6 +1377,20 @@ const App: React.FC = () => {
         </div>
       </header>
 
+      {appNotice && (
+        <div
+          role={appNotice.type === 'error' ? 'alert' : 'status'}
+          className={`no-print mx-4 md:mx-8 mt-4 px-4 py-3 rounded-2xl border text-xs font-bold flex items-center justify-between ${
+            appNotice.type === 'error'
+              ? 'bg-rose-50 border-rose-200 text-rose-700'
+              : 'bg-indigo-50 border-indigo-200 text-indigo-800'
+          }`}
+        >
+          <span>{appNotice.message}</span>
+          <button onClick={() => setAppNotice(null)} className="ml-3 opacity-70 hover:opacity-100">✕</button>
+        </div>
+      )}
+
       <main className="p-4 md:p-8 pb-28 md:pb-8 max-w-7xl mx-auto w-full print:p-0 print:max-w-none">{renderTabContent()}</main>
 
       {/* Mobile Bottom Navigation with direct 1-tap access to Menu / All Options */}
@@ -1218,6 +1432,7 @@ const App: React.FC = () => {
         activeTab={activeTab}
       />
       </div>
+      </BrandProvider>
     </PermissionProvider>
   );
 };

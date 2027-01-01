@@ -114,7 +114,7 @@ class DriveBackgroundService {
     this.notify();
 
     try {
-      const folderName = currentData.backupFolderName || 'A M Food Processing - Cloud Backups';
+      const folderName = currentData.backupFolderName || 'AM - Cloud Backups';
       const success = await uploadToDrive(currentData, folderName);
 
       if (success) {

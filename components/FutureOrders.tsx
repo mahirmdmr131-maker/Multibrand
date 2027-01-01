@@ -3,6 +3,7 @@ import React, { useState, useMemo } from 'react';
 import { AppData, FutureOrder, SaleItem, Customer, Product, Sale } from '../types';
 import { IconAdd, IconPrint } from './Icons';
 import { printElement } from '../utils/printer';
+import { UNIVERSAL_UNITS } from '../utils/industryCatalog';
 
 interface FutureOrdersProps {
   data: AppData;
@@ -35,10 +36,10 @@ const FutureOrders: React.FC<FutureOrdersProps> = ({ data, updateData }) => {
     deliveryDate: new Date().toISOString().split('T')[0],
     notificationTime: '',
     advancePaid: '0',
-    items: [{ productName: '', quantity: 1, unit: 'kg', rate: 0 }] as Partial<SaleItem>[]
+    items: [{ productName: '', quantity: 1, unit: 'pcs', rate: 0 }] as Partial<SaleItem>[]
   });
 
-  const UNITS = ['kg', 'gram', 'no.', 'pkt', 'box', 'ltr', 'ml', 'bag', 'tin'];
+  const UNITS = UNIVERSAL_UNITS;
 
   const calculateItemTotal = (qty: number, rate: number, unit: string) => {
     const q = Number(qty) || 0;
@@ -48,7 +49,7 @@ const FutureOrders: React.FC<FutureOrdersProps> = ({ data, updateData }) => {
   };
 
   const currentTotal = formData.items.reduce((sum, i) => 
-    sum + calculateItemTotal(Number(i.quantity || 0), Number(i.rate || 0), i.unit || 'kg'), 0
+    sum + calculateItemTotal(Number(i.quantity || 0), Number(i.rate || 0), i.unit || 'pcs'), 0
   );
 
   const resetForm = () => {
@@ -59,12 +60,12 @@ const FutureOrders: React.FC<FutureOrdersProps> = ({ data, updateData }) => {
       deliveryDate: new Date().toISOString().split('T')[0],
       notificationTime: '',
       advancePaid: '0',
-      items: [{ productName: '', quantity: 1, unit: 'kg', rate: 0 }]
+      items: [{ productName: '', quantity: 1, unit: 'pcs', rate: 0 }]
     });
     setShowForm(false);
   };
 
-  const handleAddItem = () => setFormData(prev => ({ ...prev, items: [...prev.items, { productName: '', quantity: 1, unit: 'kg', rate: 0 }] }));
+  const handleAddItem = () => setFormData(prev => ({ ...prev, items: [...prev.items, { productName: '', quantity: 1, unit: 'pcs', rate: 0 }] }));
   const handleRemoveItem = (index: number) => setFormData(prev => ({ ...prev, items: prev.items.filter((_, i) => i !== index) }));
 
   const updateItem = (index: number, field: string, value: any) => {
@@ -516,7 +517,7 @@ const FutureOrders: React.FC<FutureOrdersProps> = ({ data, updateData }) => {
                  </div>
 
                  <div className="mt-12 text-center border-t border-black pt-4">
-                    <p className="text-[10px] font-black uppercase tracking-widest">Authorized Quote - A M Food Processing</p>
+                    <p className="text-[10px] font-black uppercase tracking-widest">Authorized Quote - {data.business?.name || 'AM'}</p>
                     <p className="text-[8px] mt-2 italic font-medium opacity-60">* This quote is valid for 7 days from {new Date().toLocaleDateString('en-GB')} *</p>
                  </div>
               </div>

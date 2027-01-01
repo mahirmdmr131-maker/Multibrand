@@ -53,6 +53,8 @@ const DEFAULT_DATA: AppData = {
   products: [],
   upiQrs: [],
   sales: [],
+  quotations: [],
+  stores: [],
   futureOrders: [],
   expenses: [],
   settlements: [],
@@ -65,7 +67,7 @@ const DEFAULT_DATA: AppData = {
   syncImmediatelyLocal: true,
   isDriveConnected: false,
   isOneDriveConnected: false,
-  backupFolderName: 'AM_Food_Manager_Backups',
+  backupFolderName: 'AM_Manager_Backups',
   snapshots: [],
   autoLogoutMinutes: 0,
   templateSettings: DEFAULT_TEMPLATE
@@ -220,6 +222,8 @@ export const loadDataAsync = async (): Promise<AppData> => {
     if (!data.products) data.products = [];
     if (!data.upiQrs) data.upiQrs = [];
     if (!data.sales) data.sales = [];
+    if (!data.quotations) data.quotations = [];
+    if (!data.stores) data.stores = [];
     if (!data.futureOrders) data.futureOrders = [];
     if (!data.expenses) data.expenses = [];
     if (!data.settlements) data.settlements = [];
@@ -268,6 +272,8 @@ export const loadData = (): AppData => {
     if (!data.products) data.products = [];
     if (!data.upiQrs) data.upiQrs = [];
     if (!data.sales) data.sales = [];
+    if (!data.quotations) data.quotations = [];
+    if (!data.stores) data.stores = [];
     if (!data.futureOrders) data.futureOrders = [];
     if (!data.expenses) data.expenses = [];
     if (!data.settlements) data.settlements = [];
@@ -308,6 +314,13 @@ export const loadData = (): AppData => {
   }
 };
 
+export const sanitizeBackupData = (data: AppData): AppData => ({
+  ...data,
+  currentUser: null,
+  adminRecoveryCode: '',
+  users: (data.users || []).map((u: any) => ({ ...u, passwordHash: '' })),
+});
+
 export const saveData = async (data: AppData): Promise<void> => {
   // Local storage is only a cache. Never persist PostgreSQL password hashes/credentials locally.
   const safeData: AppData = {
@@ -317,7 +330,11 @@ export const saveData = async (data: AppData): Promise<void> => {
   };
   const jsonStr = JSON.stringify(safeData);
   // Save to both for fallback during transition
-  localStorage.setItem(STORAGE_KEY, jsonStr);
+  try {
+    localStorage.setItem(STORAGE_KEY, jsonStr);
+  } catch (e) {
+    console.warn('localStorage quota exceeded; saving to IndexedDB only.', e);
+  }
   
   try {
     const db = await getHandleDB();

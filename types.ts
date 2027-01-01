@@ -21,7 +21,13 @@ export type Permission =
   | 'sensitive.view_revenue'
   | 'sensitive.view_dues'
   | 'sensitive.view_profit'
-  | 'sensitive.view_cost';
+  | 'sensitive.view_cost'
+  | 'brands.view'
+  | 'brands.manage'
+  | 'products.transfer'
+  | 'finance.view'
+  | 'finance.manage'
+  | 'admin.reset';
 
 export interface Role {
   id: string;
@@ -59,10 +65,90 @@ export interface AuditLogEntry {
   username: string;
   userRole: string;
   action: string;
-  category: 'Auth' | 'Product' | 'Inventory' | 'Sales' | 'Purchase' | 'Customer' | 'Supplier' | 'Manufacturing' | 'Expense' | 'UserManagement' | 'RoleManagement' | 'Settings';
+  category: 'Auth' | 'Brand' | 'Product' | 'Inventory' | 'Sales' | 'Purchase' | 'Customer' | 'Supplier' | 'Manufacturing' | 'Expense' | 'Finance' | 'UserManagement' | 'RoleManagement' | 'Settings' | 'Backup' | 'Reset';
   details: string;
+  brandId?: string;
+  entityType?: string;
+  entityId?: string;
+  beforeData?: any;
+  afterData?: any;
   ipAddress?: string;
   deviceInfo?: string;
+}
+
+export interface BrandBankDetails {
+  bankName?: string;
+  accountHolder?: string;
+  accountNumber?: string;
+  ifsc?: string;
+  branch?: string;
+}
+
+export interface BrandConfig {
+  prefix: string;
+  active?: boolean;
+  tagline?: string;
+  logo?: string;
+  legalEntity?: string;
+  legalEntityId?: string;
+  address?: string;
+  phone?: string;
+  email?: string;
+  gst?: string;
+  fssai?: string;
+  otherRegistrations?: string;
+  bankAccount?: string;
+  bankDetails?: BrandBankDetails;
+  upiId?: string;
+  upiQrImage?: string;
+  invoiceTemplate?: 'standard' | 'thermal' | 'gst_detailed' | 'compact' | 'modern';
+  invoiceFooter?: string;
+  invoiceTerms?: string;
+  financialYearStartMonth?: number;
+  defaultTaxRate?: number;
+  currency?: string;
+  currencySymbol?: string;
+  authorizedSignature?: string;
+  startingSequence?: number;
+}
+
+export interface Brand {
+  id: string;
+  name: string;
+  status?: 'active' | 'inactive' | 'archived';
+  config: BrandConfig;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface StockMovement {
+  id: string;
+  productId: string;
+  brandId: string;
+  warehouseId?: string;
+  movementType: string;
+  quantityDelta: number;
+  stockAfter?: number;
+  referenceType?: string;
+  referenceId?: string;
+  notes?: string;
+  actor: string;
+  createdAt: string;
+}
+
+export interface InventoryTransfer {
+  id: string;
+  fromBrandId: string;
+  toBrandId: string;
+  fromProductId: string;
+  toProductId?: string;
+  quantity: number;
+  fromWarehouseId?: string;
+  toWarehouseId?: string;
+  reason: string;
+  status: string;
+  actor: string;
+  createdAt: string;
 }
 
 export interface BusinessInfo {
@@ -73,6 +159,9 @@ export interface BusinessInfo {
   logo?: string;
   tagline: string;
   upiId?: string;
+  allowInsufficientStockBilling?: boolean;
+  defaultUnit?: string;
+  primaryIndustry?: string;
 }
 
 export interface CustomField {
@@ -118,7 +207,22 @@ export interface PriceHistoryEntry {
   date: string;
 }
 
-export type ProductType = 'FinishedGood' | 'RawMaterial';
+export type ProductType =
+  | 'Product'
+  | 'SparePart'
+  | 'Service'
+  | 'Automobile'
+  | 'Computer'
+  | 'Audio'
+  | 'Electronics'
+  | 'Electrical'
+  | 'Hardware'
+  | 'Software'
+  | 'Medicine'
+  | 'Surgical'
+  | 'Consumable'
+  | 'FinishedGood'
+  | 'RawMaterial';
 
 export interface InventoryBatch {
   batchNumber: string;
@@ -132,14 +236,29 @@ export interface Product {
   brandId?: string;
   id: string;
   name: string;
-  code?: string; // SKU
+  code?: string; // Product code / SKU
+  sku?: string;
+  partNumber?: string;
+  manufacturer?: string;
+  category?: string;
+  description?: string;
   productType?: ProductType;
+  trackStock?: boolean; // False for services, software, or untracked items
+  purchasePrice?: number;
   defaultRate: number;
-  wholesaleRate?: number; 
+  retailPrice?: number;
+  wholesaleRate?: number;
   unit: string;
-  currentStock?: number; 
-  minThreshold?: number; 
-  priceHistory?: PriceHistoryEntry[]; 
+  currentStock?: number;
+  minThreshold?: number;
+  serialNumber?: string;
+  batchNumber?: string;
+  expiryDate?: string;
+  warrantyPeriod?: string;
+  photoUrl?: string;
+  isActive?: boolean;
+  isArchived?: boolean;
+  priceHistory?: PriceHistoryEntry[];
   batches?: InventoryBatch[];
   hsnCode?: string;
   gstPercent?: number;
@@ -175,6 +294,7 @@ export interface PurchaseItem {
 }
 
 export interface Purchase {
+  brandId?: string;
   id: string;
   invoiceNumber: string;
   date: string;
@@ -205,6 +325,7 @@ export interface Customer {
 
 export interface SaleItem {
   productId?: string;
+  brandId?: string;
   id: string;
   productName: string;
   quantity: number;
@@ -213,8 +334,17 @@ export interface SaleItem {
   total: number;
   batchNumber?: string; 
   expiryDate?: string;
+  serialOrBatch?: string;
+  warrantyNote?: string;
   gstPercent?: number;
   taxAmount?: number;
+  hsnCode?: string;
+  sku?: string;
+  isServiceOrAdhoc?: boolean;
+  isNonStock?: boolean;
+  billedWithoutFullStock?: boolean;
+  stockShortage?: number;
+  stockQuantity?: number;
 }
 
 export type SplitTenderMethod = 'Cash' | 'UPI' | 'Card' | 'Bank Transfer' | 'Pending';
@@ -254,10 +384,17 @@ export interface Sale {
   originalPaymentMethod?: PaymentMethod; 
   selectedUpiQrId?: string; 
   includePreviousBalance?: boolean; 
+  status?: 'Issued' | 'Partially Returned' | 'Returned' | 'Cancelled';
+  cancelledAt?: string;
+  cancelledReason?: string;
+  paymentAllocations?: any[];
+  allowInsufficientStock?: boolean;
+  hasStockShortage?: boolean;
   updatedAt?: string | number;
 }
 
 export interface FutureOrder {
+  brandId?: string;
   id: string;
   orderNumber: string;
   customerName: string;
@@ -273,7 +410,39 @@ export interface FutureOrder {
   updatedAt?: string | number;
 }
 
+export type QuotationStatus = 'Draft' | 'Sent' | 'Accepted' | 'Expired' | 'Converted';
+
+export interface Quotation {
+  brandId?: string;
+  businessSnapshot?: BusinessInfo & Partial<BrandConfig>;
+  id: string;
+  quotationNumber: string;
+  date: string;
+  validUntil: string;
+  customerId?: string;
+  customerName: string;
+  customerContact?: string;
+  customerAddress?: string;
+  customerGst?: string;
+  items: SaleItem[];
+  subTotal: number;
+  discountType?: 'flat' | 'percent';
+  discountValue?: number;
+  discountAmount: number;
+  taxAmount: number;
+  totalAmount: number;
+  notes?: string;
+  terms?: string;
+  status: QuotationStatus;
+  convertedSaleId?: string;
+  convertedAt?: string;
+  createdBy: string;
+  createdAt?: string;
+  updatedAt?: string | number;
+}
+
 export interface Expense {
+  brandId?: string;
   id: string;
   date: string;
   dueDate?: string; 
@@ -369,20 +538,6 @@ export interface QualityLog {
   updatedAt?: string | number;
 }
 
-export interface QualityLog {
-  id: string;
-  date: string;
-  batchNumber: string;
-  productId: string;
-  productName: string;
-  temperature?: number;
-  hygieneRating?: number; // 1 to 5
-  inspector: string;
-  notes?: string;
-  status: 'Pass' | 'Fail' | 'Pending';
-  updatedAt?: string | number;
-}
-
 export interface ProductionRecord {
   id: string;
   recipeId: string;
@@ -444,9 +599,34 @@ export interface Warehouse {
   updatedAt?: string | number;
 }
 
+export type StoreStatus = 'active' | 'inactive' | 'archived';
+
+export interface Store {
+  id: string;
+  code: string;
+  name: string;
+  type: string;
+  brandId?: string;
+  status: StoreStatus;
+  manager?: string;
+  phone?: string;
+  email?: string;
+  address?: string;
+  city?: string;
+  pincode?: string;
+  gstin?: string;
+  licenseNumber?: string;
+  openingHours?: string;
+  notes?: string;
+  createdAt?: string;
+  updatedAt?: string | number;
+}
+
 export interface AppData {
   version?: string; // New: Version tracking for migrations
   business: BusinessInfo | null;
+  brands?: Brand[];
+  selectedBrandId?: string;
   users: User[];
   roles: Role[];
   attendance?: AttendanceRecord[];
@@ -455,6 +635,7 @@ export interface AppData {
   equipments?: Equipment[];
   maintenanceLogs?: MaintenanceLog[];
   warehouses?: Warehouse[];
+  stores?: Store[];
   productionRecords?: ProductionRecord[];
   qualityLogs?: QualityLog[];
   currentUser: User | null;
@@ -465,6 +646,7 @@ export interface AppData {
   purchases?: Purchase[];
   upiQrs: UpiQr[]; 
   sales: Sale[];
+  quotations?: Quotation[];
   futureOrders: FutureOrder[]; 
   expenses: Expense[];
   settlements: Settlement[]; // New: Settlement Management
@@ -489,6 +671,7 @@ export interface AppData {
   hideSensitiveFinancialsFromNonAdmins?: boolean; // Master toggle to protect Gross Revenue, Total Dues, Margins
   maskFinancialsOnPos?: boolean; // Mask financial metrics on POS / cashier displays
   auditLogs?: AuditLogEntry[];
+  stockMovements?: StockMovement[];
   sidebarOrder?: NavigationTab[];
 }
 
@@ -496,6 +679,7 @@ export enum NavigationTab {
   QualityControl = 'quality_control',
   Equipment = 'equipment',
   Warehouses = 'warehouses',
+  Stores = 'stores',
   Dashboard = 'dashboard',
   Customers = 'customers',
   Suppliers = 'suppliers',
@@ -503,6 +687,7 @@ export enum NavigationTab {
   Inventory = 'inventory',
   Purchases = 'purchases',
   Sales = 'sales',
+  Quotations = 'quotations',
   FutureOrders = 'future_orders', 
   Expenses = 'expenses',
   Invoices = 'invoices',
@@ -512,6 +697,8 @@ export enum NavigationTab {
   AuditLogs = 'audit_logs',
   Manufacturing = 'manufacturing',
   BarcodeManager = 'barcode_manager',
+  Brands = 'brands',
+  BrandFinance = 'brand_finance',
   Settings = 'settings',
   About = 'about',
   AIAssistant = 'ai_assistant'

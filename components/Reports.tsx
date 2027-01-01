@@ -98,7 +98,7 @@ const Reports: React.FC<ReportsProps> = ({ data }) => {
 
   const exportToCSV = async () => {
     const rows = [
-      ['Report: A M Food Processing Financials'],
+      [`Report: ${data.business?.name || 'AM'} Financials`],
       ['Export Date', new Date().toLocaleString()],
       [''],
       ['SUMMARY'],
@@ -434,7 +434,7 @@ const Reports: React.FC<ReportsProps> = ({ data }) => {
                  </table>
                  <div className="p-6 border-2 border-dashed border-gray-300 rounded-xl h-full flex flex-col items-center justify-center text-center">
                     <p className="text-[10px] font-black uppercase text-gray-400 mb-2">Audit Status</p>
-                    <p className="text-[10px] font-bold leading-relaxed text-gray-600">This report constitutes a preliminary financial overview based on internal records for <b>A M Food Processing</b>. Data integrity is contingent upon complete entry of all daily transactions.</p>
+                    <p className="text-[10px] font-bold leading-relaxed text-gray-600">This report constitutes a preliminary financial overview based on internal records for <b>{data.business?.name || 'AM'}</b>. Data integrity is contingent upon complete entry of all daily transactions.</p>
                  </div>
               </div>
            </div>

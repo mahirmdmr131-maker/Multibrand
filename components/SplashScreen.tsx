@@ -38,7 +38,7 @@ const SplashScreen: React.FC<SplashScreenProps> = ({ business }) => {
         {/* Text Fade-In Animation */}
         <div className="text-center opacity-0 animate-fade-in-up" style={{ animationDelay: '0.6s' }}>
           <h1 className="text-4xl md:text-5xl font-black mb-4 tracking-tighter uppercase bg-clip-text text-transparent bg-gradient-to-b from-white to-indigo-200">
-            {business?.name || "A M Food Processing"}
+            {business?.name || "AM"}
           </h1>
           <div className="h-1.5 w-20 bg-indigo-500 mx-auto rounded-full mb-6 shadow-[0_0_20px_rgba(99,102,241,0.6)]"></div>
           <p className="text-indigo-300 text-[10px] md:text-xs font-black tracking-[0.6em] uppercase opacity-70">

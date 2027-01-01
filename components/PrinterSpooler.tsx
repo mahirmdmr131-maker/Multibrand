@@ -546,7 +546,7 @@ export const PrinterSpooler: React.FC<PrinterSpoolerProps> = ({ templateSettings
                       />
                     )}
                     <h1 className="font-black uppercase tracking-tight" style={{ fontSize: '1.5em', color: brandColor }}>
-                      {business?.name || 'A M FOOD PROCESSING'}
+                      {business?.name || 'AM'}
                     </h1>
                     {business?.tagline && (
                       <p className="font-bold opacity-75 uppercase text-[0.7em]">{business.tagline}</p>

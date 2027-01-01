@@ -1,6 +1,8 @@
-import React, { useState } from 'react';
-import { AppData, Product, InventoryBatch } from '../types';
-import { IconEdit } from './Icons';
+import React, { useState, useEffect } from 'react';
+import { AppData, Product, StockMovement } from '../types';
+import { useBrands } from '../src/context/BrandContext';
+import { adjustInventoryOnServer, transferInventoryOnServer, fetchStockMovements } from '../services/apiService';
+import { ITEM_TYPES, getItemTypeMeta, shouldTrackStock } from '../utils/industryCatalog';
 
 interface InventoryProps {
   data: AppData;
@@ -9,38 +11,109 @@ interface InventoryProps {
 
 export const Inventory: React.FC<InventoryProps> = ({ data, updateData }) => {
   const [searchTerm, setSearchTerm] = useState('');
-  const [filterType, setFilterType] = useState<'All' | 'RawMaterial' | 'FinishedGood' | 'LowStock'>('All');
+  const [filterType, setFilterType] = useState<string>('All');
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null);
 
   const [adjustmentQty, setAdjustmentQty] = useState(0);
   const [adjustmentReason, setAdjustmentReason] = useState('Stock Check');
 
+  const { brands, selectedBrandId, getBrand } = useBrands();
+  const [viewMode, setViewMode] = useState<'stock' | 'movements'>('stock');
+  const [movements, setMovements] = useState<StockMovement[]>(data.stockMovements || []);
+  const [transferTargetBrandId, setTransferTargetBrandId] = useState('');
+  const [transferQty, setTransferQty] = useState(0);
+  const [transferNote, setTransferNote] = useState('');
+  const [notice, setNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const loadMovements = () => {
+    fetchStockMovements()
+      .then((rows) => { if (Array.isArray(rows)) setMovements(rows); })
+      .catch(() => {});
+  };
+
+  useEffect(() => {
+    loadMovements();
+  }, []);
+
   const products = data.products || [];
 
-  const handleAdjustment = () => {
+  const handleAdjustment = async () => {
     if (!selectedProduct || adjustmentQty === 0) return;
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await adjustInventoryOnServer({
+        productId: selectedProduct.id,
+        quantityDelta: adjustmentQty,
+        reason: adjustmentReason,
+      });
+      const newStock = res?.product?.currentStock ?? (selectedProduct.currentStock || 0) + adjustmentQty;
+      const updatedProducts = products.map(p =>
+        p.id === selectedProduct.id ? { ...p, currentStock: newStock } : p
+      );
+      updateData({ products: updatedProducts });
+      setSelectedProduct({ ...selectedProduct, currentStock: newStock });
+      setAdjustmentQty(0);
+      setNotice({ type: 'ok', text: 'Stock adjusted and logged on server.' });
+      loadMovements();
+    } catch (e: any) {
+      setNotice({ type: 'err', text: e.message || 'Stock adjustment failed' });
+    } finally {
+      setBusy(false);
+    }
+  };
 
-    const newStock = (selectedProduct.currentStock || 0) + adjustmentQty;
-    const updatedProducts = products.map(p => 
-      p.id === selectedProduct.id ? { ...p, currentStock: newStock } : p
-    );
-
-    updateData({ products: updatedProducts });
-    setSelectedProduct({ ...selectedProduct, currentStock: newStock });
-    setAdjustmentQty(0);
-    alert('Stock adjusted successfully!');
+  const handleTransfer = async () => {
+    if (!selectedProduct || !transferTargetBrandId || transferQty <= 0) return;
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await transferInventoryOnServer({
+        fromProductId: selectedProduct.id,
+        quantity: transferQty,
+        reason: `${transferNote || 'Inter-brand stock transfer'} -> target brand ${transferTargetBrandId}`,
+      });
+      const newStock = res?.sourceProduct?.currentStock ?? Math.max(0, (selectedProduct.currentStock || 0) - transferQty);
+      const updatedProducts = products.map(p =>
+        p.id === selectedProduct.id ? { ...p, currentStock: newStock } : p
+      );
+      updateData({ products: updatedProducts });
+      setSelectedProduct({ ...selectedProduct, currentStock: newStock });
+      setTransferQty(0);
+      setTransferNote('');
+      setNotice({ type: 'ok', text: `Transferred ${transferQty} ${selectedProduct.unit} (product master brand unchanged).` });
+      loadMovements();
+    } catch (e: any) {
+      setNotice({ type: 'err', text: e.message || 'Stock transfer failed' });
+    } finally {
+      setBusy(false);
+    }
   };
 
   const filteredProducts = products.filter(p => {
-    if (filterType === 'LowStock') {
-      return (p.currentStock || 0) <= (p.minThreshold || 5);
+    if (selectedBrandId !== 'all' && (p.brandId || 'amfp') !== selectedBrandId) {
+      return false;
     }
-    if (filterType !== 'All' && p.productType !== filterType) {
+    if (filterType === 'NegativeStock') {
+      return shouldTrackStock(p) && (p.currentStock ?? 0) < 0;
+    }
+    if (filterType === 'LowStock') {
+      return shouldTrackStock(p) && (p.currentStock || 0) <= (p.minThreshold || 5);
+    }
+    if (filterType === 'NonStock') {
+      return !shouldTrackStock(p);
+    }
+    if (filterType !== 'All' && (p.productType || 'Product') !== filterType) {
       return false;
     }
     if (searchTerm) {
-      return p.name.toLowerCase().includes(searchTerm.toLowerCase()) || 
-             (p.code && p.code.toLowerCase().includes(searchTerm.toLowerCase()));
+      const q = searchTerm.toLowerCase();
+      return p.name.toLowerCase().includes(q) || 
+             (p.code && p.code.toLowerCase().includes(q)) ||
+             (p.sku && p.sku.toLowerCase().includes(q)) ||
+             (p.partNumber && p.partNumber.toLowerCase().includes(q)) ||
+             (p.category && p.category.toLowerCase().includes(q));
     }
     return true;
   });
@@ -50,9 +123,64 @@ export const Inventory: React.FC<InventoryProps> = ({ data, updateData }) => {
       <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
         <div>
           <h2 className="text-2xl font-bold text-gray-800 dark:text-white">Inventory Management</h2>
-          <p className="text-sm text-gray-500 dark:text-gray-400">Track stock levels, adjustments, and batches</p>
+          <p className="text-sm text-gray-500 dark:text-gray-400">Brand-wise stock levels, adjustments, transfers, and movement audit trail</p>
+        </div>
+        <div className="flex bg-white border border-slate-200 rounded-xl p-1 gap-1">
+          <button
+            onClick={() => setViewMode('stock')}
+            className={`px-3 py-1.5 rounded-lg text-xs font-bold ${viewMode === 'stock' ? 'bg-indigo-600 text-white' : 'text-slate-600'}`}
+          >
+            Stock Levels
+          </button>
+          <button
+            onClick={() => { setViewMode('movements'); loadMovements(); }}
+            className={`px-3 py-1.5 rounded-lg text-xs font-bold ${viewMode === 'movements' ? 'bg-indigo-600 text-white' : 'text-slate-600'}`}
+          >
+            Movements ({movements.length})
+          </button>
         </div>
       </div>
+
+      {notice && (
+        <div role={notice.type === 'err' ? 'alert' : 'status'} className={`px-4 py-3 rounded-2xl border text-xs font-bold flex justify-between items-center ${notice.type === 'err' ? 'bg-rose-50 border-rose-200 text-rose-700' : 'bg-emerald-50 border-emerald-200 text-emerald-700'}`}>
+          <span>{notice.text}</span>
+          <button onClick={() => setNotice(null)}>✕</button>
+        </div>
+      )}
+
+      {viewMode === 'movements' && (
+        <div className="bg-white dark:bg-slate-800 rounded-2xl border border-slate-200 shadow-sm overflow-x-auto">
+          <table className="w-full text-left text-xs">
+            <thead className="bg-slate-50 border-b text-slate-500 uppercase">
+              <tr>
+                <th className="p-3">Time</th>
+                <th className="p-3">Type</th>
+                <th className="p-3">Brand</th>
+                <th className="p-3">Product</th>
+                <th className="p-3 text-right">Delta</th>
+                <th className="p-3">Reason / Note</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {movements.map((m) => (
+                <tr key={m.id}>
+                  <td className="p-3 text-slate-500">{new Date(m.createdAt).toLocaleString()}</td>
+                  <td className="p-3 font-bold uppercase">{m.movementType}</td>
+                  <td className="p-3">{getBrand(m.brandId)?.name || m.brandId}</td>
+                  <td className="p-3 font-semibold">{products.find(p => p.id === m.productId)?.name || m.productId}</td>
+                  <td className={`p-3 text-right font-black ${m.quantityDelta < 0 ? 'text-rose-600' : 'text-emerald-600'}`}>
+                    {m.quantityDelta > 0 ? `+${m.quantityDelta}` : m.quantityDelta}
+                  </td>
+                  <td className="p-3 text-slate-600">{m.notes || m.referenceType || '-'}</td>
+                </tr>
+              ))}
+              {movements.length === 0 && (
+                <tr><td colSpan={6} className="p-8 text-center text-slate-400 font-semibold">No stock movements recorded yet.</td></tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      )}
 
       <div className="flex flex-col md:flex-row gap-4 bg-white dark:bg-slate-800 p-4 rounded-2xl shadow-sm border border-slate-200 dark:border-slate-700">
         <input 
@@ -64,13 +192,16 @@ export const Inventory: React.FC<InventoryProps> = ({ data, updateData }) => {
         />
         <select 
           value={filterType}
-          onChange={(e) => setFilterType(e.target.value as any)}
-          className="p-2 border rounded-xl dark:bg-slate-900 dark:border-slate-700 dark:text-white"
+          onChange={(e) => setFilterType(e.target.value)}
+          className="p-2 border rounded-xl dark:bg-slate-900 dark:border-slate-700 dark:text-white text-xs font-bold"
         >
           <option value="All">All Items</option>
-          <option value="RawMaterial">Raw Materials</option>
-          <option value="FinishedGood">Finished Goods</option>
+          <option value="NegativeStock">Negative / Deficit (Billed Ahead)</option>
           <option value="LowStock">Low Stock Alerts</option>
+          <option value="NonStock">Services / Non-Stock</option>
+          {ITEM_TYPES.map((t) => (
+            <option key={t.value} value={t.value}>{t.label}</option>
+          ))}
         </select>
       </div>
 
@@ -89,26 +220,45 @@ export const Inventory: React.FC<InventoryProps> = ({ data, updateData }) => {
               </thead>
               <tbody>
                 {filteredProducts.map(p => {
+                  const tracks = shouldTrackStock(p);
                   const stock = p.currentStock || 0;
                   const min = p.minThreshold || 5;
-                  const isLow = stock <= min;
+                  const isNegative = tracks && stock < 0;
+                  const isLow = tracks && stock <= min;
+                  const meta = getItemTypeMeta(p.productType);
 
                   return (
-                    <tr key={p.id} className="border-b last:border-0 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-900/50">
+                    <tr key={p.id} className={`border-b last:border-0 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-900/50 ${isNegative ? 'bg-amber-50/40' : ''}`}>
                       <td className="p-4">
                         <div className="font-semibold text-slate-800 dark:text-white">{p.name}</div>
-                        {p.code && <div className="text-xs font-mono text-slate-500">SKU: {p.code}</div>}
+                        <div className="flex flex-wrap items-center gap-2 mt-0.5">
+                          <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-100">
+                            {getBrand(p.brandId)?.name || p.brandId || 'Default'}
+                          </span>
+                          {p.code && <span className="text-xs font-mono text-slate-500">SKU: {p.code}</span>}
+                          {isNegative && (
+                            <span className="text-[10px] font-black px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-200 uppercase">
+                              Billed Ahead of Stock
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td className="p-4">
-                        <span className="text-xs font-medium px-2 py-1 bg-slate-100 dark:bg-slate-800 rounded">
-                          {p.productType === 'RawMaterial' ? 'Raw Material' : 'Finished Good'}
+                        <span className={`text-xs font-bold px-2 py-1 rounded border ${meta.badgeClass}`}>
+                          {meta.shortLabel}
                         </span>
                       </td>
                       <td className="p-4 text-right">
-                        <span className={`font-bold text-lg ${isLow ? 'text-rose-600' : 'text-slate-800 dark:text-white'}`}>
-                          {stock}
-                        </span>
-                        <span className="text-xs text-slate-500 ml-1">{p.unit}</span>
+                        {tracks ? (
+                          <>
+                            <span className={`font-bold text-lg ${isNegative ? 'text-amber-700' : isLow ? 'text-rose-600' : 'text-slate-800 dark:text-white'}`}>
+                              {stock}
+                            </span>
+                            <span className="text-xs text-slate-500 ml-1">{p.unit}</span>
+                          </>
+                        ) : (
+                          <span className="text-xs font-bold text-sky-600">No Stock</span>
+                        )}
                       </td>
                       <td className="p-4 text-center">
                         <button 
@@ -184,15 +334,85 @@ export const Inventory: React.FC<InventoryProps> = ({ data, updateData }) => {
                   </div>
                   <button 
                     onClick={handleAdjustment}
-                    disabled={adjustmentQty === 0}
+                    disabled={adjustmentQty === 0 || busy}
                     className="w-full bg-indigo-600 text-white px-4 py-2 rounded-xl font-bold hover:bg-indigo-700 disabled:opacity-50"
                   >
-                    Apply Adjustment
+                    {busy ? 'Applying...' : 'Apply Adjustment'}
                   </button>
+                  {(selectedProduct.currentStock || 0) < 0 && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={async () => {
+                        const delta = Math.abs(selectedProduct.currentStock || 0);
+                        setBusy(true);
+                        setNotice(null);
+                        try {
+                          const res = await adjustInventoryOnServer({
+                            productId: selectedProduct.id,
+                            quantityDelta: delta,
+                            reason: 'Reconcile negative stock deficit to zero',
+                          });
+                          const newStock = res?.product?.currentStock ?? 0;
+                          updateData({ products: products.map(p => p.id === selectedProduct.id ? { ...p, currentStock: newStock } : p) });
+                          setSelectedProduct({ ...selectedProduct, currentStock: newStock });
+                          setNotice({ type: 'ok', text: `Reconciled deficit (+${delta} ${selectedProduct.unit}).` });
+                          loadMovements();
+                        } catch (e: any) {
+                          setNotice({ type: 'err', text: e.message || 'Reconcile failed' });
+                        } finally {
+                          setBusy(false);
+                        }
+                      }}
+                      className="w-full bg-amber-100 text-amber-900 border border-amber-200 px-4 py-2 rounded-xl text-xs font-bold hover:bg-amber-200 disabled:opacity-50"
+                    >
+                      Reconcile Deficit to 0 (+{Math.abs(selectedProduct.currentStock || 0)} {selectedProduct.unit})
+                    </button>
+                  )}
                   <p className="text-xs text-slate-500 text-center mt-2">
                     New Stock will be: {(selectedProduct.currentStock || 0) + adjustmentQty} {selectedProduct.unit}
                   </p>
                 </div>
+
+                {brands.length > 1 && (
+                  <div className="mt-6 pt-5 border-t dark:border-slate-700 space-y-3">
+                    <h4 className="font-bold text-xs uppercase tracking-wider text-slate-500">Inter-Brand Stock Transfer</h4>
+                    <p className="text-[11px] text-slate-500">Transfers quantity for operations without changing the product master's assigned brand.</p>
+                    <select
+                      value={transferTargetBrandId}
+                      onChange={(e) => setTransferTargetBrandId(e.target.value)}
+                      className="w-full p-2 border rounded-xl text-xs font-bold"
+                    >
+                      <option value="">Target Brand...</option>
+                      {brands.filter((b) => b.id !== (selectedProduct.brandId || 'amfp')).map((b) => (
+                        <option key={b.id} value={b.id}>{b.name}</option>
+                      ))}
+                    </select>
+                    <input
+                      type="number"
+                      min="0"
+                      step="any"
+                      placeholder="Quantity to transfer"
+                      value={transferQty || ''}
+                      onChange={(e) => setTransferQty(Number(e.target.value))}
+                      className="w-full p-2 border rounded-xl text-xs"
+                    />
+                    <input
+                      type="text"
+                      placeholder="Transfer note"
+                      value={transferNote}
+                      onChange={(e) => setTransferNote(e.target.value)}
+                      className="w-full p-2 border rounded-xl text-xs"
+                    />
+                    <button
+                      onClick={handleTransfer}
+                      disabled={busy || !transferTargetBrandId || transferQty <= 0}
+                      className="w-full bg-slate-900 text-white px-4 py-2 rounded-xl text-xs font-bold disabled:opacity-50"
+                    >
+                      Record Transfer
+                    </button>
+                  </div>
+                )}
               
               <div className="mt-6 border-t dark:border-slate-700 pt-6">
                 <h4 className="font-bold text-sm uppercase tracking-wider text-slate-500 mb-4">Batches</h4>
@@ -234,7 +454,7 @@ export const Inventory: React.FC<InventoryProps> = ({ data, updateData }) => {
                      const bWh = (document.getElementById('newBatchWh') as HTMLSelectElement).value;
                      
                      if (!bNo || !bQty) {
-                       alert('Batch number and quantity are required');
+                       setNotice({ type: 'err', text: 'Batch number and quantity are required.' });
                        return;
                      }
                      

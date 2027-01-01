@@ -88,10 +88,40 @@ export const printJobLogs = pgTable('print_job_logs', {
   createdAt: timestamp('created_at').defaultNow(),
 });
 
+export const legalEntities = pgTable('legal_entities', {
+  id: text('id').primaryKey(),
+  name: text('name').notNull(),
+  gstin: text('gstin'),
+  fssai: text('fssai'),
+  pan: text('pan'),
+  address: text('address'),
+  phone: text('phone'),
+  email: text('email'),
+  bankDetails: jsonb('bank_details').notNull().default({}),
+  isActive: boolean('is_active').notNull().default(true),
+  createdAt: timestamp('created_at').defaultNow(),
+  updatedAt: timestamp('updated_at').defaultNow(),
+});
+
 export const brands = pgTable('brands', {
   id: text('id').primaryKey(),
   name: text('name').notNull(),
+  status: text('status').notNull().default('active'),
+  legalEntityId: text('legal_entity_id'),
   config: jsonb('config').notNull(),
+  createdAt: timestamp('created_at').defaultNow(),
+  updatedAt: timestamp('updated_at').defaultNow(),
+});
+
+export const brandUserAccess = pgTable('brand_user_access', {
+  userId: integer('user_id').notNull(),
+  brandId: text('brand_id').notNull().references(() => brands.id),
+});
+
+export const brandInvoiceSequences = pgTable('brand_invoice_sequences', {
+  brandId: text('brand_id').notNull().references(() => brands.id),
+  fy: text('fy').notNull(),
+  n: integer('n').notNull().default(0),
 });
 
 export const products = pgTable('products', {
@@ -99,13 +129,20 @@ export const products = pgTable('products', {
   id: text('id').primaryKey(),
   name: text('name').notNull(),
   code: text('code'),
+  sku: text('sku'),
+  category: text('category'),
+  description: text('description'),
   productType: text('product_type'),
+  purchasePrice: doublePrecision('purchase_price'),
   defaultRate: real('default_rate').notNull(),
+  retailPrice: doublePrecision('retail_price'),
   wholesaleRate: real('wholesale_rate'),
   unit: text('unit').notNull(),
   currentStock: real('current_stock').default(0),
   minThreshold: real('min_threshold').default(0),
   photoUrl: text('photo_url'),
+  isActive: boolean('is_active').notNull().default(true),
+  isArchived: boolean('is_archived').notNull().default(false),
   hsnCode: text('hsn_code'),
   gstPercent: real('gst_percent'),
   qrCodeData: text('qr_code_data'),
@@ -160,6 +197,10 @@ export const sales = pgTable('sales', {
   isPaid: boolean('is_paid'),
   selectedUpiQrId: text('selected_upi_qr_id'),
   includePreviousBalance: boolean('include_previous_balance'),
+  status: text('status').notNull().default('Issued'),
+  cancelledAt: timestamp('cancelled_at'),
+  cancelledReason: text('cancelled_reason'),
+  paymentAllocations: jsonb('payment_allocations'),
   createdAt: text('created_at'),
   updatedAt: text('updated_at'),
 });
@@ -331,6 +372,7 @@ export const nanduTarballs = pgTable('nandu_tarballs', {
 
 
 export const futureOrders = pgTable('future_orders', {
+  brandId: text('brand_id').notNull().default('amfp').references(() => brands.id),
   id: text('id').primaryKey(),
   orderNumber: text('order_number').notNull(),
   customerName: text('customer_name').notNull(),
@@ -344,4 +386,126 @@ export const futureOrders = pgTable('future_orders', {
   status: text('status').notNull(),
   isNotified: boolean('is_notified'),
   updatedAt: text('updated_at'),
+});
+
+export const checkoutGroups = pgTable('checkout_groups', {
+  id: text('id').primaryKey(),
+  customerId: text('customer_id'),
+  customerName: text('customer_name'),
+  brandIds: jsonb('brand_ids').notNull().default([]),
+  totalPaise: integer('total_paise').notNull().default(0),
+  paidPaise: integer('paid_paise').notNull().default(0),
+  paymentMode: text('payment_mode').notNull().default('combined'),
+  paymentMethod: text('payment_method').notNull(),
+  splitPayments: jsonb('split_payments'),
+  createdBy: text('created_by').notNull(),
+  createdAt: timestamp('created_at').defaultNow(),
+});
+
+export const paymentAllocations = pgTable('payment_allocations', {
+  id: text('id').primaryKey(),
+  checkoutId: text('checkout_id'),
+  saleId: text('sale_id').notNull(),
+  brandId: text('brand_id').notNull(),
+  method: text('method').notNull(),
+  amountPaise: integer('amount_paise').notNull(),
+  reference: text('reference'),
+  allocatedBy: text('allocated_by').notNull(),
+  createdAt: timestamp('created_at').defaultNow(),
+});
+
+export const invoiceAdjustments = pgTable('invoice_adjustments', {
+  id: text('id').primaryKey(),
+  saleId: text('sale_id').notNull(),
+  kind: text('kind').notNull(),
+  amountPaise: integer('amount_paise').notNull(),
+  details: jsonb('details').notNull(),
+  actor: text('actor').notNull(),
+  createdAt: timestamp('created_at').defaultNow(),
+});
+
+export const sharedExpenseGroups = pgTable('shared_expense_groups', {
+  id: text('id').primaryKey(),
+  description: text('description').notNull(),
+  amountPaise: integer('amount_paise').notNull(),
+  method: text('method').notNull(),
+  actor: text('actor').notNull(),
+  createdAt: timestamp('created_at').defaultNow(),
+});
+
+export const sharedExpenseAllocations = pgTable('shared_expense_allocations', {
+  groupId: text('group_id').notNull(),
+  brandId: text('brand_id').notNull(),
+  amountPaise: integer('amount_paise').notNull(),
+});
+
+export const accountingJournal = pgTable('accounting_journal', {
+  id: text('id').primaryKey(),
+  brandId: text('brand_id').notNull(),
+  postingDate: text('posting_date').notNull(),
+  sourceRef: text('source_ref').notNull(),
+  description: text('description').notNull(),
+  actor: text('actor').notNull(),
+  debitAccount: text('debit_account').notNull(),
+  creditAccount: text('credit_account').notNull(),
+  amountPaise: integer('amount_paise').notNull(),
+  supplierId: text('supplier_id'),
+  createdAt: timestamp('created_at').defaultNow(),
+});
+
+export const bankMatches = pgTable('bank_matches', {
+  journalId: text('journal_id').primaryKey(),
+  accountRef: text('account_ref').notNull(),
+  statementRef: text('statement_ref').notNull(),
+  statementDate: text('statement_date').notNull(),
+  amountPaise: integer('amount_paise').notNull(),
+  actor: text('actor').notNull(),
+  createdAt: timestamp('created_at').defaultNow(),
+});
+
+export const stockMovements = pgTable('stock_movements', {
+  id: text('id').primaryKey(),
+  productId: text('product_id').notNull(),
+  brandId: text('brand_id').notNull(),
+  warehouseId: text('warehouse_id'),
+  movementType: text('movement_type').notNull(),
+  quantityDelta: doublePrecision('quantity_delta').notNull(),
+  stockAfter: doublePrecision('stock_after'),
+  referenceType: text('reference_type'),
+  referenceId: text('reference_id'),
+  notes: text('notes'),
+  actor: text('actor').notNull(),
+  createdAt: timestamp('created_at').defaultNow(),
+});
+
+export const inventoryTransfers = pgTable('inventory_transfers', {
+  id: text('id').primaryKey(),
+  fromBrandId: text('from_brand_id').notNull(),
+  toBrandId: text('to_brand_id').notNull(),
+  fromProductId: text('from_product_id').notNull(),
+  toProductId: text('to_product_id'),
+  quantity: doublePrecision('quantity').notNull(),
+  fromWarehouseId: text('from_warehouse_id'),
+  toWarehouseId: text('to_warehouse_id'),
+  reason: text('reason').notNull(),
+  status: text('status').notNull().default('Completed'),
+  actor: text('actor').notNull(),
+  createdAt: timestamp('created_at').defaultNow(),
+});
+
+export const auditLogs = pgTable('audit_logs', {
+  id: text('id').primaryKey(),
+  userId: text('user_id'),
+  username: text('username'),
+  userRole: text('user_role'),
+  brandId: text('brand_id'),
+  category: text('category').notNull(),
+  action: text('action').notNull(),
+  entityType: text('entity_type'),
+  entityId: text('entity_id'),
+  beforeData: jsonb('before_data'),
+  afterData: jsonb('after_data'),
+  details: text('details'),
+  ipAddress: text('ip_address'),
+  createdAt: timestamp('created_at').defaultNow(),
 });

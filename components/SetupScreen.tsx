@@ -5,18 +5,20 @@ import { ALL_PERMISSIONS } from '../utils/rbac';
 import { initGoogleAuth, getBackupInfo, downloadFromDrive } from '../utils/googleDrive';
 
 interface SetupScreenProps {
-  onComplete: (business: BusinessInfo, admin: User, recoveryCode: string) => void;
+  onComplete: (business: BusinessInfo, admin: User, recoveryCode: string) => void | Promise<void>;
   onImport: (data: AppData) => void;
 }
 
 const SetupScreen: React.FC<SetupScreenProps> = ({ onComplete, onImport }) => {
   const [isSyncing, setIsSyncing] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [setupError, setSetupError] = useState('');
   const [formData, setFormData] = useState<BusinessInfo>({
-    name: 'A M Food Processing',
+    name: 'AM',
     phone: '',
     address: '',
     gst: '',
-    tagline: 'Quality Food Processing',
+    tagline: 'Business Management Suite',
     logo: ''
   });
   
@@ -176,25 +178,35 @@ const SetupScreen: React.FC<SetupScreenProps> = ({ onComplete, onImport }) => {
     if (fileInputRef.current) fileInputRef.current.value = '';
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (formData.name && formData.phone && adminData.password && adminData.recoveryCode) {
-      const adminId = (typeof crypto !== 'undefined' && crypto.randomUUID) 
-        ? crypto.randomUUID() 
-        : 'admin_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
-        
-      const admin: User = {
-        id: adminId,
-        username: adminData.username || 'admin',
-        passwordHash: adminData.password,
-        phone: adminData.phone,
-        role: 'super_admin',
-        createdAt: new Date().toISOString(),
-        isActive: true
-      };
-      onComplete(formData, admin, adminData.recoveryCode);
-    } else {
-      alert('Please fill all required fields including Recovery Code.');
+    setSetupError('');
+    if (!formData.name || !formData.phone || !adminData.password || !adminData.recoveryCode) {
+      setSetupError('Please fill all required fields including Recovery Code.');
+      return;
+    }
+
+    const adminId = (typeof crypto !== 'undefined' && crypto.randomUUID)
+      ? crypto.randomUUID()
+      : 'admin_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
+
+    const admin: User = {
+      id: adminId,
+      username: adminData.username || 'admin',
+      passwordHash: adminData.password,
+      phone: adminData.phone,
+      role: 'super_admin',
+      createdAt: new Date().toISOString(),
+      isActive: true
+    };
+
+    setIsSubmitting(true);
+    try {
+      await onComplete(formData, admin, adminData.recoveryCode);
+    } catch (error: any) {
+      setSetupError(error?.message || 'Unable to complete setup. Please try again.');
+    } finally {
+      setIsSubmitting(false);
     }
   };
 
@@ -274,15 +286,22 @@ const SetupScreen: React.FC<SetupScreenProps> = ({ onComplete, onImport }) => {
               <input type="text" required className="w-full px-4 py-2 border-2 border-rose-100 bg-rose-50 rounded-xl outline-none focus:ring-2 focus:ring-rose-500 font-mono text-center" value={adminData.recoveryCode} onChange={e => setAdminData({ ...adminData, recoveryCode: e.target.value })} placeholder="e.g. AMFOOD-2025" />
               <p className="text-[10px] text-slate-400 mt-2">Use this code to reset the admin password if you forget it.</p>
             </div>
+            {setupError && (
+              <div role="alert" className="p-3 bg-rose-50 border border-rose-200 text-rose-700 rounded-xl text-xs font-bold">
+                {setupError}
+              </div>
+            )}
             <div className="pt-4">
-              <button type="submit" className="w-full bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-4 rounded-xl shadow-lg transition-all active:scale-95">Complete Setup</button>
+              <button type="submit" disabled={isSubmitting} className="w-full bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white font-bold py-4 rounded-xl shadow-lg transition-all active:scale-95">
+                {isSubmitting ? 'Completing Setup...' : 'Complete Setup'}
+              </button>
             </div>
           </div>
         </form>
       </div>
       
       <p className="mt-8 text-slate-500 text-xs font-medium uppercase tracking-widest opacity-50">
-        A M Food Processing • System Initialization
+        AM • System Initialization
       </p>
     </div>
   );

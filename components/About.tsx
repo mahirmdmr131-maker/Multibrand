@@ -29,7 +29,7 @@ const About: React.FC<AboutProps> = ({ data }) => {
           </div>
 
           <h2 className="text-4xl font-black text-slate-900 uppercase tracking-tight mb-2">
-            AM Food Manager
+            {data.business?.name || 'AM'}
           </h2>
           <p className="text-indigo-600 font-black text-xs uppercase tracking-[0.4em] mb-8">
             Enterprise Management Suite
@@ -39,7 +39,7 @@ const About: React.FC<AboutProps> = ({ data }) => {
 
           <div className="space-y-6 max-w-lg text-slate-600 leading-relaxed font-medium">
             <p className="text-sm">
-              A comprehensive multi-device LAN business management ecosystem designed specifically for the food processing industry. Built on a robust Node.js and PostgreSQL architecture to ensure real-time synchronization, data integrity, and rapid operations across all devices on your local network.
+              A comprehensive multi-device, multi-brand LAN business management ecosystem for billing, inventory, stores, quotations, and accounting. Built on a robust Node.js and PostgreSQL architecture to ensure real-time synchronization, data integrity, and rapid operations across all devices on your local network.
             </p>
             
             <div className="bg-slate-50 p-8 rounded-[40px] border border-slate-100 space-y-4">
@@ -73,7 +73,7 @@ const About: React.FC<AboutProps> = ({ data }) => {
           </div>
 
           <p className="mt-16 text-[9px] font-bold text-slate-400 uppercase tracking-widest">
-            © 2025 A M Food Processing. All Rights Reserved.
+            © 2025 {data.business?.name || 'AM'}. All Rights Reserved.
           </p>
         </div>
       </div>

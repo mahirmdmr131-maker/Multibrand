@@ -162,7 +162,7 @@ const Customers: React.FC<CustomersProps> = ({
   // Helper: Send WhatsApp Due Reminder
   const sendWhatsAppReminder = (customer: Customer) => {
     const cleanPhone = customer.phone.replace(/[^0-9]/g, '');
-    const bizName = data.business?.name || 'A M Food Processing';
+    const bizName = data.business?.name || 'AM';
     const upiText = data.business?.upiId ? `\n\nDirect UPI ID for payment: *${data.business.upiId}*` : '';
     
     // Find unpaid sales
@@ -186,7 +186,7 @@ const Customers: React.FC<CustomersProps> = ({
   // Send WhatsApp Statement
   const sendWhatsAppStatement = (customer: Customer) => {
     const cleanPhone = customer.phone.replace(/[^0-9]/g, '');
-    const bizName = data.business?.name || 'A M Food Processing';
+    const bizName = data.business?.name || 'AM';
     const lifetimeRev = getCustomerRevenue(customer.id);
     const invoiceCount = getCustomerInvoiceCount(customer.id);
 
@@ -490,7 +490,7 @@ const Customers: React.FC<CustomersProps> = ({
   // Export Customer List to CSV
   const handleExportCustomersCSV = async () => {
     const rows = [
-      [`Customer Directory Export - ${data.business?.name || 'A M Food Processing'}`],
+      [`Customer Directory Export - ${data.business?.name || 'AM'}`],
       ['Name', 'Category', 'Phone', 'Email', 'Address', 'GSTIN', 'Credit Limit (₹)', 'Pending Dues (₹)', 'Total Lifetime Sales (₹)', 'Total Bills', 'Joined Date', 'Notes']
     ];
 

@@ -1,5 +1,6 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { AppData, AuditLogEntry } from '../types';
+import { fetchServerAuditLogs } from '../services/apiService';
 
 interface AuditLogViewerProps {
   data: AppData;
@@ -12,17 +13,32 @@ export const AuditLogViewer: React.FC<AuditLogViewerProps> = ({ data, updateData
 
   const [searchTerm, setSearchTerm] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('ALL');
+  const [serverLogs, setServerLogs] = useState<AuditLogEntry[]>([]);
+  const [notice, setNotice] = useState('');
+
+  useEffect(() => {
+    fetchServerAuditLogs()
+      .then((rows) => {
+        if (Array.isArray(rows)) setServerLogs(rows);
+      })
+      .catch(() => {});
+  }, []);
 
   const logs = useMemo(() => {
-    return data.auditLogs || [];
-  }, [data.auditLogs]);
+    const map = new Map<string, AuditLogEntry>();
+    [...serverLogs, ...(data.auditLogs || [])].forEach((l) => {
+      if (l && l.id && !map.has(l.id)) map.set(l.id, l);
+    });
+    return Array.from(map.values()).sort((a, b) => String(b.timestamp || '').localeCompare(String(a.timestamp || '')));
+  }, [serverLogs, data.auditLogs]);
 
   const filteredLogs = useMemo(() => {
     return logs.filter(log => {
+      const q = searchTerm.toLowerCase();
       const matchesSearch =
-        log.username.toLowerCase().includes(searchTerm.toLowerCase()) ||
-        log.action.toLowerCase().includes(searchTerm.toLowerCase()) ||
-        log.details.toLowerCase().includes(searchTerm.toLowerCase());
+        (log.username || '').toLowerCase().includes(q) ||
+        (log.action || '').toLowerCase().includes(q) ||
+        (log.details || '').toLowerCase().includes(q);
 
       const matchesCat = categoryFilter === 'ALL' || log.category === categoryFilter;
 
@@ -31,13 +47,7 @@ export const AuditLogViewer: React.FC<AuditLogViewerProps> = ({ data, updateData
   }, [logs, searchTerm, categoryFilter]);
 
   const handleClearLogs = () => {
-    if (!isSuperAdmin) {
-      alert("Only Super Administrators can purge audit logs.");
-      return;
-    }
-    if (confirm("Are you sure you want to clear all activity logs? This action is irreversible.")) {
-      updateData(prev => ({ ...prev, auditLogs: [] }));
-    }
+    setNotice('Server audit logs are append-only and immutable for compliance. They cannot be edited or deleted.');
   };
 
   const handleExportCSV = () => {
@@ -96,6 +106,13 @@ export const AuditLogViewer: React.FC<AuditLogViewerProps> = ({ data, updateData
           )}
         </div>
       </div>
+
+      {notice && (
+        <div role="status" className="bg-amber-50 border border-amber-200 text-amber-800 px-4 py-3 rounded-2xl text-xs font-bold flex justify-between items-center">
+          <span>{notice}</span>
+          <button onClick={() => setNotice('')} className="ml-2">✕</button>
+        </div>
+      )}
 
       {/* Filter Toolbar */}
       <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm flex flex-col md:flex-row gap-4 items-center justify-between">

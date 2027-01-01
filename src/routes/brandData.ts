@@ -1,99 +1,796 @@
+import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
+import bcrypt from 'bcryptjs';
+import { eq, sql } from 'drizzle-orm';
 import { weighted } from '../finance/weighted.mjs';
 import { percentageAllocation } from '../finance/percentage.js';
-import { eq, sql } from 'drizzle-orm';
-import { db } from '../db/index.js';
+import { db, isPostgresConfigured } from '../db/index.js';
 import * as s from '../db/schema.js';
-import bcrypt from 'bcrypt';
-import fs from 'fs';
-// Saved on the server, outside the public uploads folder, before anything is replaced.
-async function snapshot(tx:any,id:string){
- const data:any={version:1};
- [data.brand]=await tx.select().from(s.brands).where(eq(s.brands.id,id));
- if(!data.brand)throw new Error('Unknown brand');
- for(const [k,t] of Object.entries<any>({products:s.products,sales:s.sales,expenses:s.expenses,purchases:s.purchases}))data[k]=await tx.select().from(t).where(eq(t.brandId,id));
- data.adjustments=(await tx.execute(sql`SELECT a.* FROM invoice_adjustments a JOIN sales s ON s.id=a.sale_id WHERE s.brand_id=${id}`)).rows;
- data.sequences=(await tx.execute(sql`SELECT * FROM brand_invoice_sequences WHERE brand_id=${id}`)).rows;
- fs.mkdirSync('backups',{recursive:true});
- fs.writeFileSync(`backups/${encodeURIComponent(id)}-${Date.now()}.json`,JSON.stringify(data),{flag:'wx',mode:0o600});
+import { writeAuditLog } from './audit.js';
+
+const BACKUP_DIR = path.resolve(process.cwd(), 'backups');
+
+const ensureBackupDir = () => {
+  if (!fs.existsSync(BACKUP_DIR)) {
+    fs.mkdirSync(BACKUP_DIR, { recursive: true, mode: 0o700 });
+  }
+};
+
+export const safeBackupPath = (filename: string): string => {
+  const clean = path.basename(String(filename || ''));
+  if (!/^[a-zA-Z0-9._-]+\.json$/.test(clean)) {
+    throw new Error('Invalid backup filename');
+  }
+  const resolved = path.resolve(BACKUP_DIR, clean);
+  if (!resolved.startsWith(BACKUP_DIR + path.sep)) {
+    throw new Error('Invalid backup path');
+  }
+  return resolved;
+};
+
+export const sha256Of = (content: string) =>
+  crypto.createHash('sha256').update(content).digest('hex');
+
+const cents = (v: any) => Math.round((Number(v) || 0) * 100);
+
+const VALID_ACCOUNTS = new Set([
+  'cash',
+  'bank',
+  'receivable',
+  'inventory',
+  'payable',
+  'tax',
+  'equity',
+  'sales',
+  'other_income',
+  'cogs',
+  'expense',
+  'clearing',
+  'accrued_expense',
+]);
+
+const validateImageDataUrl = (value: unknown, label: string, maxLen = 700_000): string | null => {
+  if (!value) return null;
+  const str = String(value);
+  if (str.length > maxLen || !/^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/.test(str)) {
+    return `${label} must be a PNG, JPEG, or WebP image under ${Math.round(maxLen / 1400)} KB`;
+  }
+  return null;
+};
+
+export async function createServerSnapshot(brandId: string | 'all', actor: string): Promise<{
+  filename: string;
+  sizeBytes: number;
+  checksum: string;
+  createdAt: string;
+  scope: string;
+}> {
+  ensureBackupDir();
+  const payload: any = {
+    version: 2,
+    scope: brandId,
+    createdAt: new Date().toISOString(),
+    createdBy: actor,
+  };
+
+  if (brandId === 'all') {
+    payload.brands = await db.select().from(s.brands);
+    payload.products = await db.select().from(s.products);
+    payload.customers = await db.select().from(s.customers);
+    payload.suppliers = await db.select().from(s.suppliers);
+    payload.sales = await db.select().from(s.sales);
+    payload.expenses = await db.select().from(s.expenses);
+    payload.purchases = await db.select().from(s.purchases);
+    payload.futureOrders = await db.select().from(s.futureOrders);
+    payload.adjustments = await db.select().from(s.invoiceAdjustments);
+    payload.sequences = await db.select().from(s.brandInvoiceSequences);
+    payload.checkoutGroups = await db.select().from(s.checkoutGroups);
+    payload.paymentAllocations = await db.select().from(s.paymentAllocations);
+    payload.sharedExpenseGroups = await db.select().from(s.sharedExpenseGroups);
+    payload.sharedExpenseAllocations = await db.select().from(s.sharedExpenseAllocations);
+    payload.journal = await db.select().from(s.accountingJournal);
+    payload.stockMovements = await db.select().from(s.stockMovements);
+    payload.inventoryTransfers = await db.select().from(s.inventoryTransfers);
+    payload.auditLogs = await db.select().from(s.auditLogs);
+  } else {
+    const [brand] = await db.select().from(s.brands).where(eq(s.brands.id, brandId));
+    if (!brand) throw new Error('Unknown brand');
+    payload.brand = brand;
+    payload.products = await db.select().from(s.products).where(eq(s.products.brandId, brandId));
+    const sales = await db.select().from(s.sales).where(eq(s.sales.brandId, brandId));
+    payload.sales = sales;
+    const saleIds = new Set(sales.map((x: any) => x.id));
+    payload.expenses = await db.select().from(s.expenses).where(eq(s.expenses.brandId, brandId));
+    payload.purchases = await db.select().from(s.purchases).where(eq(s.purchases.brandId, brandId));
+    payload.futureOrders = await db.select().from(s.futureOrders).where(eq(s.futureOrders.brandId, brandId));
+    const allAdj = await db.select().from(s.invoiceAdjustments);
+    payload.adjustments = allAdj.filter((a: any) => saleIds.has(a.saleId || a.sale_id));
+    payload.sequences = await db.select().from(s.brandInvoiceSequences).where(eq(s.brandInvoiceSequences.brandId, brandId));
+    payload.sharedExpenseAllocations = await db.select().from(s.sharedExpenseAllocations).where(eq(s.sharedExpenseAllocations.brandId, brandId));
+    payload.journal = await db.select().from(s.accountingJournal).where(eq(s.accountingJournal.brandId, brandId));
+    payload.stockMovements = await db.select().from(s.stockMovements).where(eq(s.stockMovements.brandId, brandId));
+  }
+
+  const json = JSON.stringify(payload, null, 2);
+  const checksum = sha256Of(json);
+  const wrapper = JSON.stringify({ checksum, ...payload }, null, 2);
+  const safeScope = String(brandId).replace(/[^a-zA-Z0-9_-]/g, '_');
+  const filename = `billingam-${safeScope}-${Date.now()}.json`;
+  const target = safeBackupPath(filename);
+  fs.writeFileSync(target, wrapper, { flag: 'wx', mode: 0o600 });
+  return {
+    filename,
+    sizeBytes: Buffer.byteLength(wrapper, 'utf8'),
+    checksum,
+    createdAt: payload.createdAt,
+    scope: brandId,
+  };
 }
-const tables:any={products:s.products,sales:s.sales,expenses:s.expenses,purchases:s.purchases};
-async function dues(tx:any,brand:string){const r=await tx.execute(sql`SELECT s.customer_id c, sum(greatest(0, round(s.total_amount::numeric*100)-round(coalesce(s.amount_paid,0)::numeric*100)-coalesce(a.r,0))) d FROM sales s LEFT JOIN (SELECT sale_id,sum(amount_paise) r FROM invoice_adjustments WHERE kind='return' GROUP BY sale_id) a ON a.sale_id=s.id WHERE s.brand_id=${brand} AND s.customer_id IS NOT NULL GROUP BY s.customer_id`);return new Map<string,number>(r.rows.map((x:any)=>[x.c,Number(x.d)]));}
-export function brandDataRoutes(router:any,requireSuperAdmin:any){
- const run=(fn:(req:any,tx:any)=>Promise<any>)=>async(req:any,res:any)=>{try{res.json(await db.transaction(async tx=>{await tx.execute(sql`SELECT pg_advisory_xact_lock(728413)`);return fn(req,tx);}));}catch(e:any){res.status(400).json({error:e.message});}};
- async function replace(tx:any,id:string,data:any,withProducts:boolean){
-  await snapshot(tx,id);
-  const before=await dues(tx,id);
-  await tx.execute(sql`DELETE FROM invoice_adjustments WHERE sale_id IN (SELECT id FROM sales WHERE brand_id=${id})`);
-  for(const k of Object.keys(tables)){if(k==='products'&&!withProducts)continue;await tx.delete(tables[k]).where(eq(tables[k].brandId,id));
-   for(const row of data[k]||[]){if(row.brandId!==id)throw new Error('Backup contains another brand');await tx.insert(tables[k]).values(row);}}
-  for(const a of data.adjustments||[]){const r=await tx.execute(sql`INSERT INTO invoice_adjustments(id,sale_id,kind,amount_paise,details,actor,created_at) SELECT ${a.id},id,${a.kind},${a.amount_paise},${JSON.stringify(a.details)}::jsonb,${a.actor},${a.created_at} FROM sales WHERE id=${a.sale_id} AND brand_id=${id} RETURNING id`);if(!r.rows.length)throw new Error('Adjustment has no invoice');}
-  // Invoice numbers are never reused, so sequences only move up.
-  for(const q of data.sequences||[])await tx.execute(sql`INSERT INTO brand_invoice_sequences(brand_id,fy,n) VALUES(${id},${q.fy},${q.n}) ON CONFLICT(brand_id,fy) DO UPDATE SET n=greatest(brand_invoice_sequences.n,excluded.n)`);
-  const after=await dues(tx,id);
-  for(const c of new Set([...before.keys(),...after.keys()])){const d=((after.get(c)||0)-(before.get(c)||0))/100;if(d)await tx.execute(sql`UPDATE customers SET pending_balance=coalesce(pending_balance,0)+${d} WHERE id=${c}`);}
-  return {success:true};
- }
- // Logos are printed into HTML, so only plain image data is accepted.
- const validBrand=async(req:any,res:any,next:any)=>{try{const {id,name,config}=req.body||{};const target=String(req.params.id||id||'');
-  if(!String(name||'').trim()||!/^[A-Z]{1,5}$/.test(config?.prefix))return res.status(400).json({error:'Brand needs a name and a prefix of 1–5 capital letters'});
-  if(config.logo&&(config.logo.length>700000||!/^data:image\/(png|jpeg);base64,[A-Za-z0-9+/=]+$/.test(config.logo)))return res.status(400).json({error:'Logo must be a PNG or JPEG under 500 KB'});
-  const all=await db.select().from(s.brands);if(all.some((b:any)=>b.id!==target&&b.config?.prefix===config.prefix))return res.status(409).json({error:'Another brand already uses this invoice prefix'});next();}catch{res.status(500).json({error:'Could not check brand'});}};
- router.post('/brands',requireSuperAdmin,validBrand);router.put('/brands/:id',requireSuperAdmin,validBrand);
- const reauth=async(req:any,res:any,next:any)=>{if(await bcrypt.compare(String(req.body?.password||''),req.user.passwordHash))return next();res.status(403).json({error:'Password is incorrect'});};
- // Issued invoices are corrected by return or refund, never edited or deleted.
- const locked=async(req:any,res:any,next:any)=>{try{const id=String(req.params.id||req.body?.id||'');const [row]=await db.select().from(s.sales).where(eq(s.sales.id,id));if(row)return res.status(409).json({error:'This invoice is locked. Record a return or refund.'});next();}catch{res.status(500).json({error:'Could not check invoice'});}};
- router.post('/sales',locked);router.put('/sales/:id',locked);router.delete('/sales/:id',locked);
- for(const action of ['restore','reset']) router.post('/finance/'+action+'/:id',requireSuperAdmin,reauth,(_req:any,res:any)=>res.status(409).json({error:'Destructive replacement disabled until complete dependency-safe recovery is implemented'}));
- router.put('/finance/assign/:table/:row',requireSuperAdmin,run(async(req,tx)=>{const t=['expenses','purchases'].includes(req.params.table)&&tables[req.params.table];if(!t)throw new Error('Only expenses or purchases');const r=await tx.update(t).set({brandId:req.body.brandId}).where(eq(t.id,req.params.row)).returning();if(!r.length)throw new Error('Not found');return r[0];}));
- router.post('/finance/journal',requireSuperAdmin,run(async(req,tx)=>{
- const {id,brandId,date,source,description,debit,credit,amount,supplierId}=req.body;
- const p=Math.round(Number(amount)*100);
- if(!Number.isSafeInteger(p)||p<=0||![id,brandId,date,source,description,debit,credit].every(x=>typeof x==='string'&&x.trim())||!/^\d{4}-\d{2}-\d{2}$/.test(date))throw Error('Invalid journal entry');
- const r=await tx.execute(sql`INSERT INTO accounting_journal(id,brand_id,posting_date,source_ref,description,actor,debit_account,credit_account,amount_paise,supplier_id) VALUES(${id},${brandId},${date}::date,${source},${description},${String(req.user.id)},${debit},${credit},${p},${supplierId||null}) RETURNING id`);return r.rows[0];
- }));
- router.get('/finance/ledger/:id',requireSuperAdmin,run(async(req,tx)=>{
- const id=req.params.id;
- const rows=(await tx.execute(sql`SELECT account,sum(debit)/100.0 debit,sum(credit)/100.0 credit FROM accounting_lines WHERE brand_id=${id} OR ${id}='all' GROUP BY account ORDER BY account`)).rows;
- const suppliers=(await tx.execute(sql`SELECT supplier_id,sum(credit-debit)/100.0 payable FROM accounting_lines WHERE account='payable' AND (brand_id=${id} OR ${id}='all') GROUP BY supplier_id`)).rows;
- const entries=(await tx.execute(sql`SELECT * FROM accounting_journal WHERE brand_id=${id} OR ${id}='all' ORDER BY posting_date,created_at,id`)).rows;
- const net=(a:string)=>rows.filter((r:any)=>r.account===a).reduce((n:number,r:any)=>n+Number(r.credit)-Number(r.debit),0);
- return {basis:'Manual and supported automatic postings only; not a complete business statement',trialBalance:rows,suppliers,entries,sales:net('sales'),cogs:-net('cogs'),grossProfit:net('sales')+net('cogs'),netProfit:net('sales')+net('cogs')+net('other_income')+net('expense')};
- }));
- router.get('/finance/bank-pending',requireSuperAdmin,run(async(_req,tx)=>(await tx.execute(sql`SELECT j.* FROM accounting_journal j LEFT JOIN bank_matches m ON m.journal_id=j.id WHERE m.journal_id IS NULL AND (j.debit_account='clearing' OR j.credit_account='clearing') AND j.id LIKE 'auto:%' ORDER BY j.created_at`)).rows));
- router.post('/finance/bank-match',requireSuperAdmin,run(async(req,tx)=>{
- const {journalId,accountRef,statementRef,date,amount}=req.body;const p=Math.round(Number(amount)*100);
- if(![journalId,accountRef,statementRef,date].every(x=>typeof x==='string'&&x.trim())||!Number.isSafeInteger(p)||p<=0)throw Error('Invalid statement match');
- const j:any=(await tx.execute(sql`SELECT * FROM accounting_journal WHERE id=${journalId} AND id LIKE 'auto:%' AND (debit_account='clearing' OR credit_account='clearing') FOR UPDATE`)).rows[0];
- if(!j||Number(j.amount_paise)!==p)throw Error('Statement amount must match journal exactly');
- await tx.execute(sql`INSERT INTO bank_matches(journal_id,account_ref,statement_ref,statement_date,amount_paise,actor) VALUES(${journalId},${accountRef},${statementRef},${date}::date,${p},${String(req.user.id)})`);
- const incoming=j.debit_account==='clearing';await tx.execute(sql`SELECT auto_post(${'bank-match:'+journalId},${j.brand_id},${date}::date,${String(req.user.id)},${incoming?'bank':'clearing'},${incoming?'clearing':'bank'},${p}::bigint)`);return {success:true};
- }));
- router.get('/finance/tax-register',requireSuperAdmin,run(async(req,tx)=>{
- const {from,to}=req.query;if(typeof from!=='string'||typeof to!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(from)||!/^\d{4}-\d{2}-\d{2}$/.test(to)||from>to)throw Error('Invalid period');
- return {basis:'Draft outward invoice register only; verify GST registration, credit notes and tax classification before filing',invoices:(await tx.execute(sql`SELECT brand_id,invoice_number,date,business_snapshot->>'gst' gstin,customer_id,total_amount,tax_amount,total_amount-coalesce(tax_amount,0) taxable_value FROM sales WHERE left(date,10) BETWEEN ${from} AND ${to} ORDER BY gstin,date,invoice_number`)).rows,adjustments:(await tx.execute(sql`SELECT a.*,s.brand_id,s.invoice_number,s.business_snapshot->>'gst' gstin FROM invoice_adjustments a JOIN sales s ON s.id=a.sale_id WHERE a.kind='return' AND a.created_at::date BETWEEN ${from}::date AND ${to}::date`)).rows};
- }));
- router.get('/finance/allocation-brands',requireSuperAdmin,run(async(_req,tx)=>tx.select({id:s.brands.id,name:s.brands.name}).from(s.brands)));
- router.post('/finance/shared-expense',requireSuperAdmin,run(async(req,tx)=>{
- const {id,description,amount,method,allocations}=req.body;
- const total=Math.round(Number(amount)*100);
- if(typeof id!=='string'||!id||typeof description!=='string'||!description.trim()||!Number.isSafeInteger(total)||total<=0||!['equal','percentage','sales','custom'].includes(method)||!Array.isArray(allocations)||!allocations.length)throw new Error('Invalid shared expense');
- let salesRows:any[]=[];
- if(method==='sales'){
- const {from,to}=req.body;if(!/^\d{4}-\d{2}-\d{2}$/.test(from)||!/^\d{4}-\d{2}-\d{2}$/.test(to)||from>to)throw Error('Invalid sales period');
- const ids=allocations.map((a:any)=>a.brandId);if(new Set(ids).size!==ids.length||ids.some((x:any)=>typeof x!=='string'))throw Error('Invalid brands');
- const r=await tx.execute(sql`SELECT b.id, greatest(0,coalesce(sum(round(s.total_amount::numeric*100)-coalesce((SELECT sum(a.amount_paise) FROM invoice_adjustments a WHERE a.sale_id=s.id AND a.kind='return'),0)),0)) weight FROM brands b LEFT JOIN sales s ON s.brand_id=b.id AND left(s.date,10) BETWEEN ${from} AND ${to} GROUP BY b.id`);
- const selected=r.rows.filter((x:any)=>ids.includes(x.id));if(selected.length!==ids.length)throw Error('Unknown brand');
- salesRows=weighted(total,selected.map((x:any)=>({brandId:x.id,weight:x.weight})));
- }
- const seen=new Set();const rows=method==='sales'?salesRows:method==='percentage'?percentageAllocation(total,allocations):allocations.map((a:any)=>{const p=Math.round(Number(a.amount)*100);if(typeof a.brandId!=='string'||seen.has(a.brandId)||!Number.isSafeInteger(p)||p<=0)throw new Error('Invalid allocation');seen.add(a.brandId);return {...a,p};});
- if(rows.reduce((n:number,a:any)=>n+a.p,0)!==total)throw new Error('Allocations must equal total');
- await tx.execute(sql`INSERT INTO shared_expense_groups(id,description,amount_paise,method,actor) VALUES(${id},${description},${total},${method},${String(req.user.id)})`);
- for(const a of rows)await tx.execute(sql`INSERT INTO shared_expense_allocations(group_id,brand_id,amount_paise) VALUES(${id},${a.brandId},${a.p})`);
- return {success:true,id,allocations:rows.map((a:any)=>({brandId:a.brandId,amount:a.p/100}))};
- }));
- router.get('/finance/accounting',requireSuperAdmin,run(async(req,tx)=>{
- const result=await tx.execute(sql`WITH adj AS (SELECT sale_id,coalesce(sum(amount_paise) FILTER(WHERE kind='return'),0) r,coalesce(sum(amount_paise) FILTER(WHERE kind='refund'),0) f FROM invoice_adjustments GROUP BY sale_id), v AS (SELECT s.brand_id,round(s.total_amount::numeric*100) t,round(coalesce(s.amount_paid,0)::numeric*100) p,coalesce(a.r,0) r,coalesce(a.f,0) f FROM sales s LEFT JOIN adj a ON a.sale_id=s.id), totals AS (SELECT brand_id,sum(t) gross_sales,sum(r) returns,sum(t-r) net_sales,sum(p-f) net_receipts,sum(f) refunds,sum(greatest(0,t-r-p+f)) receivable,sum(greatest(0,p-f-t+r)) customer_credit FROM v GROUP BY brand_id) SELECT b.id,b.name,coalesce(t.gross_sales,0)/100 gross_sales,coalesce(t.returns,0)/100 returns,coalesce(t.net_sales,0)/100 net_sales,coalesce(t.net_receipts,0)/100 net_receipts,coalesce(t.refunds,0)/100 refunds,coalesce(t.receivable,0)/100 receivable,coalesce(t.customer_credit,0)/100 customer_credit,(SELECT coalesce(sum(round(amount::numeric*100)),0)/100 FROM expenses WHERE brand_id=b.id) direct_expenses,(SELECT coalesce(sum(amount_paise),0)/100.0 FROM shared_expense_allocations WHERE brand_id=b.id) shared_expenses,(SELECT coalesce(sum(round(total_amount::numeric*100)),0)/100 FROM purchases WHERE brand_id=b.id) purchases FROM brands b LEFT JOIN totals t ON t.brand_id=b.id ORDER BY b.name`);
- return result.rows;
- }));
- router.get('/finance/summary/:id',requireSuperAdmin,run(async(req,tx)=>{const id=req.params.id;const r=await tx.execute(sql`WITH v AS (SELECT round(s.total_amount::numeric*100) t, round(coalesce(s.amount_paid,0)::numeric*100) p, coalesce(sum(a.amount_paise) FILTER(WHERE a.kind='return'),0) r, coalesce(sum(a.amount_paise) FILTER(WHERE a.kind='refund'),0) f FROM sales s LEFT JOIN invoice_adjustments a ON a.sale_id=s.id WHERE s.brand_id=${id} GROUP BY s.id) SELECT coalesce(sum(t),0)/100 AS gross_sales, coalesce(sum(r),0)/100 AS returns, coalesce(sum(t-r),0)/100 AS net_sales, coalesce(sum(p),0)/100 AS collected, coalesce(sum(f),0)/100 AS refunded, coalesce(sum(greatest(0,t-r-p+f)),0)/100 AS receivable, coalesce(sum(greatest(0,p-f-t+r)),0)/100 AS credit_owed, (SELECT coalesce(sum(amount::numeric),0) FROM expenses WHERE brand_id=${id}) AS expenses, (SELECT coalesce(sum(total_amount::numeric),0) FROM purchases WHERE brand_id=${id}) AS purchases FROM v`);return r.rows[0];}));
+
+export function brandDataRoutes(router: any, requireSuperAdmin: any) {
+  const run = (fn: (req: any, tx: any) => Promise<any>) => async (req: any, res: any) => {
+    try {
+      const result = isPostgresConfigured
+        ? await db.transaction(async (tx) => {
+            await tx.execute(sql`SELECT pg_advisory_xact_lock(728413)`);
+            return fn(req, tx);
+          })
+        : await fn(req, db);
+      res.json(result);
+    } catch (e: any) {
+      res.status(400).json({ error: e.message || 'Operation failed' });
+    }
+  };
+
+  // Validate brand creation & edits (logo, QR, signature, unique invoice prefix)
+  const validBrand = async (req: any, res: any, next: any) => {
+    try {
+      const { id, name, config, status } = req.body || {};
+      const target = String(req.params.id || id || '').trim();
+      if (!String(name || '').trim()) {
+        return res.status(400).json({ error: 'Brand name is required' });
+      }
+      const prefix = String(config?.prefix || '').toUpperCase().trim();
+      if (!/^[A-Z0-9]{1,8}$/.test(prefix)) {
+        return res.status(400).json({ error: 'Invoice prefix must be 1–8 capital letters or digits' });
+      }
+      if (status && !['active', 'inactive', 'archived'].includes(status)) {
+        return res.status(400).json({ error: 'Invalid brand status' });
+      }
+      const logoErr = validateImageDataUrl(config?.logo, 'Logo');
+      if (logoErr) return res.status(400).json({ error: logoErr });
+      const qrErr = validateImageDataUrl(config?.upiQrImage, 'UPI QR image');
+      if (qrErr) return res.status(400).json({ error: qrErr });
+      const sigErr = validateImageDataUrl(config?.authorizedSignature, 'Authorized signature', 400_000);
+      if (sigErr) return res.status(400).json({ error: sigErr });
+
+      const all = await db.select().from(s.brands);
+      if (all.some((b: any) => b.id !== target && String(b.config?.prefix || '').toUpperCase() === prefix)) {
+        return res.status(409).json({ error: 'Another brand already uses this invoice prefix' });
+      }
+
+      if (req.body.config) {
+        req.body.config = { ...req.body.config, prefix };
+      }
+      next();
+    } catch {
+      res.status(500).json({ error: 'Could not validate brand configuration' });
+    }
+  };
+
+  router.post('/brands', requireSuperAdmin, validBrand);
+  router.put('/brands/:id', requireSuperAdmin, validBrand);
+
+  const reauth = async (req: any, res: any, next: any) => {
+    const pwd = String(req.body?.password || '');
+    if (!pwd || !(await bcrypt.compare(pwd, req.user.passwordHash))) {
+      return res.status(403).json({ error: 'Password verification failed' });
+    }
+    next();
+  };
+
+  // Issued invoices are corrected by reversal/return/refund, never edited or hard-deleted.
+  const lockedSale = async (req: any, res: any, next: any) => {
+    try {
+      const id = String(req.params.id || req.body?.id || '');
+      if (!id) return next();
+      const [row] = await db.select().from(s.sales).where(eq(s.sales.id, id));
+      if (row) {
+        return res.status(409).json({ error: 'Issued invoices are locked. Record a return, refund, or cancellation reversal.' });
+      }
+      next();
+    } catch {
+      res.status(500).json({ error: 'Could not verify invoice lock status' });
+    }
+  };
+  router.post('/sales', lockedSale);
+  router.put('/sales/:id', lockedSale);
+  router.delete('/sales/:id', lockedSale);
+
+  // Move expense/purchase to another brand (Super Admin only + audited)
+  router.put(
+    '/finance/assign/:table/:row',
+    requireSuperAdmin,
+    run(async (req, tx) => {
+      const map: Record<string, any> = { expenses: s.expenses, purchases: s.purchases };
+      const t = map[req.params.table];
+      if (!t) throw new Error('Only expenses or purchases can be reassigned');
+      const targetBrandId = String(req.body?.brandId || '').trim();
+      const [brand] = await tx.select().from(s.brands).where(eq(s.brands.id, targetBrandId));
+      if (!brand) throw new Error('Target brand not found');
+      const [before] = await tx.select().from(t).where(eq(t.id, req.params.row));
+      if (!before) throw new Error('Record not found');
+      const [updated] = await tx.update(t).set({ brandId: targetBrandId }).where(eq(t.id, req.params.row)).returning();
+      await writeAuditLog(
+        {
+          req,
+          brandId: targetBrandId,
+          category: 'Finance',
+          action: 'Reassign Brand',
+          entityType: req.params.table,
+          entityId: req.params.row,
+          beforeData: { brandId: before.brandId },
+          afterData: { brandId: targetBrandId },
+          details: `Moved ${req.params.table} record ${req.params.row} to brand ${brand.name}`,
+        },
+        tx
+      );
+      return updated;
+    })
+  );
+
+  // Balanced double-entry accounting journal
+  router.post(
+    '/finance/journal',
+    requireSuperAdmin,
+    run(async (req, tx) => {
+      const { id, brandId, date, source, description, debit, credit, amount, supplierId } = req.body || {};
+      const p = cents(amount);
+      if (
+        !Number.isSafeInteger(p) ||
+        p <= 0 ||
+        ![id, brandId, date, source, description, debit, credit].every((x) => typeof x === 'string' && x.trim()) ||
+        !/^\d{4}-\d{2}-\d{2}$/.test(date)
+      ) {
+        throw new Error('Invalid journal entry');
+      }
+      if (!VALID_ACCOUNTS.has(debit) || !VALID_ACCOUNTS.has(credit) || debit === credit) {
+        throw new Error('Invalid or identical debit/credit accounts');
+      }
+      if ((debit === 'payable' || credit === 'payable') && !supplierId) {
+        throw new Error('Supplier ID is required for payable entries');
+      }
+      const [brand] = await tx.select().from(s.brands).where(eq(s.brands.id, brandId));
+      if (!brand) throw new Error('Unknown brand');
+
+      const [entry] = await tx
+        .insert(s.accountingJournal)
+        .values({
+          id: String(id),
+          brandId: String(brandId),
+          postingDate: String(date),
+          sourceRef: String(source).trim(),
+          description: String(description).trim(),
+          actor: String(req.user.id),
+          debitAccount: String(debit),
+          creditAccount: String(credit),
+          amountPaise: p,
+          supplierId: supplierId ? String(supplierId) : null,
+          createdAt: new Date(),
+        })
+        .returning();
+
+      await writeAuditLog(
+        {
+          req,
+          brandId: String(brandId),
+          category: 'Finance',
+          action: 'Journal Entry Posted',
+          entityType: 'accounting_journal',
+          entityId: entry.id,
+          afterData: entry,
+          details: `${debit} / ${credit} ₹${(p / 100).toFixed(2)} — ${description}`,
+        },
+        tx
+      );
+      return entry;
+    })
+  );
+
+  // Ledger / Trial balance / P&L / Supplier payables (works in PG & memory)
+  router.get(
+    '/finance/ledger/:id',
+    requireSuperAdmin,
+    run(async (req, tx) => {
+      const id = String(req.params.id);
+      const allEntries = await tx.select().from(s.accountingJournal);
+      const entries = id === 'all' ? allEntries : allEntries.filter((e: any) => e.brandId === id);
+
+      const acctMap = new Map<string, { account: string; debit: number; credit: number }>();
+      const supplierMap = new Map<string, number>();
+
+      for (const e of entries) {
+        const amt = Number(e.amountPaise || 0);
+        const dr = acctMap.get(e.debitAccount) || { account: e.debitAccount, debit: 0, credit: 0 };
+        dr.debit += amt;
+        acctMap.set(e.debitAccount, dr);
+
+        const cr = acctMap.get(e.creditAccount) || { account: e.creditAccount, debit: 0, credit: 0 };
+        cr.credit += amt;
+        acctMap.set(e.creditAccount, cr);
+
+        if (e.supplierId) {
+          if (e.creditAccount === 'payable') supplierMap.set(e.supplierId, (supplierMap.get(e.supplierId) || 0) + amt);
+          if (e.debitAccount === 'payable') supplierMap.set(e.supplierId, (supplierMap.get(e.supplierId) || 0) - amt);
+        }
+      }
+
+      const trialBalance = [...acctMap.values()]
+        .sort((a, b) => a.account.localeCompare(b.account))
+        .map((r) => ({ account: r.account, debit: r.debit / 100, credit: r.credit / 100 }));
+      const suppliers = [...supplierMap.entries()].map(([supplier_id, p]) => ({
+        supplier_id,
+        payable: p / 100,
+      }));
+      const net = (a: string) =>
+        trialBalance.filter((r) => r.account === a).reduce((n, r) => n + r.credit - r.debit, 0);
+
+      return {
+        basis: 'Posted manual and automatic journal entries',
+        trialBalance,
+        suppliers,
+        entries,
+        sales: net('sales'),
+        cogs: -net('cogs'),
+        grossProfit: net('sales') + net('cogs'),
+        netProfit: net('sales') + net('cogs') + net('other_income') + net('expense'),
+      };
+    })
+  );
+
+  // Unreconciled electronic payments
+  router.get(
+    '/finance/bank-pending',
+    requireSuperAdmin,
+    run(async (_req, tx) => {
+      const entries = await tx.select().from(s.accountingJournal);
+      const matches = await tx.select().from(s.bankMatches);
+      const matched = new Set(matches.map((m: any) => m.journalId));
+      return entries.filter(
+        (j: any) =>
+          !matched.has(j.id) &&
+          String(j.id).startsWith('auto:') &&
+          (j.debitAccount === 'clearing' || j.creditAccount === 'clearing')
+      );
+    })
+  );
+
+  router.post(
+    '/finance/bank-match',
+    requireSuperAdmin,
+    run(async (req, tx) => {
+      const { journalId, accountRef, statementRef, date, amount } = req.body || {};
+      const p = cents(amount);
+      if (
+        ![journalId, accountRef, statementRef, date].every((x) => typeof x === 'string' && x.trim()) ||
+        !Number.isSafeInteger(p) ||
+        p <= 0
+      ) {
+        throw new Error('Invalid bank statement match');
+      }
+      const [j] = await tx.select().from(s.accountingJournal).where(eq(s.accountingJournal.id, String(journalId)));
+      if (!j || Number(j.amountPaise) !== p) {
+        throw new Error('Statement amount must match journal entry exactly');
+      }
+      await tx.insert(s.bankMatches).values({
+        journalId: String(journalId),
+        accountRef: String(accountRef).trim(),
+        statementRef: String(statementRef).trim(),
+        statementDate: String(date),
+        amountPaise: p,
+        actor: String(req.user.id),
+        createdAt: new Date(),
+      });
+      const incoming = j.debitAccount === 'clearing';
+      await tx.insert(s.accountingJournal).values({
+        id: `auto:bank-match:${journalId}`,
+        brandId: j.brandId,
+        postingDate: String(date),
+        sourceRef: String(statementRef).trim(),
+        description: `Bank statement match (${accountRef})`,
+        actor: String(req.user.id),
+        debitAccount: incoming ? 'bank' : 'clearing',
+        creditAccount: incoming ? 'clearing' : 'bank',
+        amountPaise: p,
+        createdAt: new Date(),
+      });
+      await writeAuditLog(
+        {
+          req,
+          brandId: j.brandId,
+          category: 'Finance',
+          action: 'Bank Statement Matched',
+          entityType: 'bank_matches',
+          entityId: String(journalId),
+          details: `Matched statement ref ${statementRef} (₹${(p / 100).toFixed(2)})`,
+        },
+        tx
+      );
+      return { success: true };
+    })
+  );
+
+  // Statutory Tax Register organized by Legal Entity / GSTIN
+  router.get(
+    '/finance/tax-register',
+    requireSuperAdmin,
+    run(async (req, tx) => {
+      const from = String(req.query.from || '');
+      const to = String(req.query.to || '');
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(from) || !/^\d{4}-\d{2}-\d{2}$/.test(to) || from > to) {
+        throw new Error('Invalid date period (YYYY-MM-DD)');
+      }
+      const sales = await tx.select().from(s.sales);
+      const adj = await tx.select().from(s.invoiceAdjustments);
+      const saleById = new Map<string, any>(sales.map((x: any) => [x.id, x]));
+
+      const invoices = sales
+        .filter((x: any) => {
+          const d = String(x.date || '').slice(0, 10);
+          return d >= from && d <= to;
+        })
+        .map((x: any) => {
+          const snap: any = x.businessSnapshot || {};
+          const gstin = snap.gst || 'UNREGISTERED';
+          const legalEntity = snap.legalEntity || snap.name || x.brandId;
+          const total = Number(x.totalAmount || 0);
+          const tax = Number(x.taxAmount || 0);
+          return {
+            brand_id: x.brandId,
+            legal_entity: legalEntity,
+            gstin,
+            invoice_number: x.invoiceNumber,
+            date: String(x.date || '').slice(0, 10),
+            status: x.status || 'Issued',
+            customer_name: x.customerName,
+            taxable_value: Number((total - tax).toFixed(2)),
+            tax_amount: Number(tax.toFixed(2)),
+            total_amount: Number(total.toFixed(2)),
+          };
+        })
+        .sort((a: any, b: any) => a.gstin.localeCompare(b.gstin) || a.date.localeCompare(b.date) || a.invoice_number.localeCompare(b.invoice_number));
+
+      const groupedByGstin: Record<string, any> = {};
+      for (const inv of invoices) {
+        const key = `${inv.legal_entity}::${inv.gstin}`;
+        if (!groupedByGstin[key]) {
+          groupedByGstin[key] = {
+            legalEntity: inv.legal_entity,
+            gstin: inv.gstin,
+            invoiceCount: 0,
+            taxableValue: 0,
+            taxAmount: 0,
+            totalAmount: 0,
+          };
+        }
+        groupedByGstin[key].invoiceCount += 1;
+        groupedByGstin[key].taxableValue += inv.taxable_value;
+        groupedByGstin[key].taxAmount += inv.tax_amount;
+        groupedByGstin[key].totalAmount += inv.total_amount;
+      }
+
+      const adjustments = adj
+        .filter((a: any) => {
+          const d = a.createdAt ? new Date(a.createdAt).toISOString().slice(0, 10) : '';
+          return (a.kind === 'return' || a.kind === 'cancellation') && d >= from && d <= to;
+        })
+        .map((a: any) => {
+          const sale = saleById.get(a.saleId);
+          return {
+            ...a,
+            brand_id: sale?.brandId,
+            invoice_number: sale?.invoiceNumber,
+            gstin: sale?.businessSnapshot?.gst || 'UNREGISTERED',
+          };
+        });
+
+      return {
+        basis: 'Draft outward invoice register grouped by legal entity / GSTIN; verify credit notes and tax classification before statutory filing',
+        period: { from, to },
+        summaryByEntity: Object.values(groupedByGstin),
+        invoices,
+        adjustments,
+      };
+    })
+  );
+
+  router.get(
+    '/finance/allocation-brands',
+    requireSuperAdmin,
+    run(async (_req, tx) => {
+      const rows = await tx.select().from(s.brands);
+      return rows.map((b: any) => ({ id: b.id, name: b.name, status: b.status || 'active' }));
+    })
+  );
+
+  // Shared Expense Allocation: equal | percentage | sales | custom
+  router.post(
+    '/finance/shared-expense',
+    requireSuperAdmin,
+    run(async (req, tx) => {
+      const { id, description, amount, method, allocations, from, to } = req.body || {};
+      const total = cents(amount);
+      if (
+        typeof id !== 'string' ||
+        !id.trim() ||
+        typeof description !== 'string' ||
+        !description.trim() ||
+        !Number.isSafeInteger(total) ||
+        total <= 0 ||
+        !['equal', 'percentage', 'sales', 'custom'].includes(method) ||
+        !Array.isArray(allocations) ||
+        !allocations.length
+      ) {
+        throw new Error('Invalid shared expense parameters');
+      }
+
+      const allBrands = await tx.select().from(s.brands);
+      const validBrandIds = new Set(allBrands.map((b: any) => b.id));
+      const ids = allocations.map((a: any) => String(a?.brandId || ''));
+      if (new Set(ids).size !== ids.length || ids.some((x) => !validBrandIds.has(x))) {
+        throw new Error('Duplicate or unknown brand in allocations');
+      }
+
+      let rows: { brandId: string; p: number }[] = [];
+      if (method === 'equal') {
+        const count = ids.length;
+        const base = Math.floor(total / count);
+        let rem = total - base * count;
+        rows = ids.map((brandId) => {
+          const extra = rem > 0 ? 1 : 0;
+          if (rem > 0) rem -= 1;
+          return { brandId, p: base + extra };
+        });
+      } else if (method === 'percentage') {
+        rows = percentageAllocation(total, allocations).map((r) => ({ brandId: r.brandId, p: r.p }));
+      } else if (method === 'sales') {
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(String(from || '')) || !/^\d{4}-\d{2}-\d{2}$/.test(String(to || '')) || from > to) {
+          throw new Error('Valid sales period (from/to YYYY-MM-DD) is required');
+        }
+        const sales = await tx.select().from(s.sales);
+        const adj = await tx.select().from(s.invoiceAdjustments);
+        const returnsBySale = new Map<string, number>();
+        for (const a of adj) {
+          if (a.kind === 'return' || a.kind === 'cancellation') {
+            returnsBySale.set(a.saleId, (returnsBySale.get(a.saleId) || 0) + Number(a.amountPaise || 0));
+          }
+        }
+        const weightMap = new Map<string, number>(ids.map((bid) => [bid, 0]));
+        for (const sale of sales) {
+          const d = String(sale.date || '').slice(0, 10);
+          if (d >= from && d <= to && weightMap.has(sale.brandId)) {
+            const net = Math.max(0, cents(sale.totalAmount) - (returnsBySale.get(sale.id) || 0));
+            weightMap.set(sale.brandId, (weightMap.get(sale.brandId) || 0) + net);
+          }
+        }
+        rows = weighted(
+          total,
+          ids.map((brandId) => ({ brandId, weight: weightMap.get(brandId) || 0 }))
+        );
+      } else {
+        rows = allocations.map((a: any) => {
+          const p = cents(a.amount);
+          if (!Number.isSafeInteger(p) || p <= 0) throw new Error('Custom allocation amounts must be positive');
+          return { brandId: String(a.brandId), p };
+        });
+      }
+
+      if (rows.reduce((n, r) => n + r.p, 0) !== total) {
+        throw new Error('Allocated amounts must equal total shared expense');
+      }
+
+      await tx.insert(s.sharedExpenseGroups).values({
+        id: String(id),
+        description: String(description).trim(),
+        amountPaise: total,
+        method,
+        actor: String(req.user.id),
+        createdAt: new Date(),
+      });
+
+      const postingDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
+      for (const r of rows) {
+        await tx.insert(s.sharedExpenseAllocations).values({
+          groupId: String(id),
+          brandId: r.brandId,
+          amountPaise: r.p,
+        });
+        await tx.insert(s.accountingJournal).values({
+          id: `auto:shared:${id}:${r.brandId}`,
+          brandId: r.brandId,
+          postingDate,
+          sourceRef: String(id),
+          description: `Shared expense (${method}): ${description.trim()}`,
+          actor: String(req.user.id),
+          debitAccount: 'expense',
+          creditAccount: 'accrued_expense',
+          amountPaise: r.p,
+          createdAt: new Date(),
+        });
+      }
+
+      await writeAuditLog(
+        {
+          req,
+          category: 'Finance',
+          action: 'Shared Expense Allocated',
+          entityType: 'shared_expense_groups',
+          entityId: String(id),
+          afterData: { description, total: total / 100, method, allocations: rows },
+          details: `Allocated ₹${(total / 100).toFixed(2)} via ${method} across ${rows.length} brand(s)`,
+        },
+        tx
+      );
+
+      return {
+        success: true,
+        id,
+        method,
+        total: total / 100,
+        allocations: rows.map((r) => ({ brandId: r.brandId, amount: r.p / 100 })),
+      };
+    })
+  );
+
+  // List shared expense allocation history
+  router.get(
+    '/finance/shared-expenses',
+    requireSuperAdmin,
+    run(async (_req, tx) => {
+      const groups = await tx.select().from(s.sharedExpenseGroups);
+      const allocs = await tx.select().from(s.sharedExpenseAllocations);
+      return groups.map((g: any) => ({
+        ...g,
+        amount: Number(g.amountPaise || 0) / 100,
+        allocations: allocs
+          .filter((a: any) => a.groupId === g.id)
+          .map((a: any) => ({ brandId: a.brandId, amount: Number(a.amountPaise || 0) / 100 })),
+      }));
+    })
+  );
+
+  // All-brand accounting overview
+  router.get(
+    '/finance/accounting',
+    requireSuperAdmin,
+    run(async (_req, tx) => {
+      const brands = await tx.select().from(s.brands);
+      const sales = await tx.select().from(s.sales);
+      const adj = await tx.select().from(s.invoiceAdjustments);
+      const expenses = await tx.select().from(s.expenses);
+      const shared = await tx.select().from(s.sharedExpenseAllocations);
+      const purchases = await tx.select().from(s.purchases);
+
+      const retBySale = new Map<string, number>();
+      const refBySale = new Map<string, number>();
+      for (const a of adj) {
+        if (a.kind === 'return' || a.kind === 'cancellation') {
+          retBySale.set(a.saleId, (retBySale.get(a.saleId) || 0) + Number(a.amountPaise || 0));
+        }
+        if (a.kind === 'refund') {
+          refBySale.set(a.saleId, (refBySale.get(a.saleId) || 0) + Number(a.amountPaise || 0));
+        }
+      }
+
+      return brands
+        .map((b: any) => {
+          const bSales = sales.filter((x: any) => x.brandId === b.id);
+          let gross = 0, returns = 0, paid = 0, refunds = 0, tax = 0, discounts = 0, receivable = 0, credit = 0;
+          for (const x of bSales) {
+            const t = cents(x.totalAmount);
+            const p = cents(x.amountPaid);
+            const r = retBySale.get(x.id) || 0;
+            const f = refBySale.get(x.id) || 0;
+            gross += t;
+            returns += r;
+            paid += p;
+            refunds += f;
+            tax += cents(x.taxAmount);
+            discounts += cents(x.discountAmount);
+            receivable += Math.max(0, t - r - p + f);
+            credit += Math.max(0, p - f - t + r);
+          }
+          const directExp = expenses
+            .filter((e: any) => e.brandId === b.id)
+            .reduce((n: number, e: any) => n + cents(e.amount), 0);
+          const sharedExp = shared
+            .filter((sh: any) => sh.brandId === b.id)
+            .reduce((n: number, sh: any) => n + Number(sh.amountPaise || 0), 0);
+          const purch = purchases
+            .filter((pu: any) => pu.brandId === b.id)
+            .reduce((n: number, pu: any) => n + cents(pu.totalAmount), 0);
+          const netSales = gross - returns;
+          const totalExpenses = directExp + sharedExp;
+          return {
+            id: b.id,
+            name: b.name,
+            status: b.status || 'active',
+            gross_sales: gross / 100,
+            returns: returns / 100,
+            net_sales: netSales / 100,
+            discounts: discounts / 100,
+            tax_collected: tax / 100,
+            net_receipts: (paid - refunds) / 100,
+            refunds: refunds / 100,
+            receivable: receivable / 100,
+            customer_credit: credit / 100,
+            direct_expenses: directExp / 100,
+            shared_expenses: sharedExp / 100,
+            purchases: purch / 100,
+            net_profit_estimate: (netSales - totalExpenses - purch) / 100,
+          };
+        })
+        .sort((a: any, b: any) => a.name.localeCompare(b.name));
+    })
+  );
+
+  router.get(
+    '/finance/summary/:id',
+    requireSuperAdmin,
+    run(async (req, tx) => {
+      const id = String(req.params.id);
+      const sales = (await tx.select().from(s.sales)).filter((x: any) => id === 'all' || x.brandId === id);
+      const adj = await tx.select().from(s.invoiceAdjustments);
+      const expenses = (await tx.select().from(s.expenses)).filter((x: any) => id === 'all' || x.brandId === id);
+      const purchases = (await tx.select().from(s.purchases)).filter((x: any) => id === 'all' || x.brandId === id);
+
+      const retBySale = new Map<string, number>();
+      const refBySale = new Map<string, number>();
+      for (const a of adj) {
+        if (a.kind === 'return' || a.kind === 'cancellation') {
+          retBySale.set(a.saleId, (retBySale.get(a.saleId) || 0) + Number(a.amountPaise || 0));
+        }
+        if (a.kind === 'refund') {
+          refBySale.set(a.saleId, (refBySale.get(a.saleId) || 0) + Number(a.amountPaise || 0));
+        }
+      }
+      let gross = 0, returns = 0, collected = 0, refunded = 0, receivable = 0, credit = 0;
+      for (const x of sales) {
+        const t = cents(x.totalAmount);
+        const p = cents(x.amountPaid);
+        const r = retBySale.get(x.id) || 0;
+        const f = refBySale.get(x.id) || 0;
+        gross += t;
+        returns += r;
+        collected += p;
+        refunded += f;
+        receivable += Math.max(0, t - r - p + f);
+        credit += Math.max(0, p - f - t + r);
+      }
+      return {
+        gross_sales: gross / 100,
+        returns: returns / 100,
+        net_sales: (gross - returns) / 100,
+        collected: collected / 100,
+        refunded: refunded / 100,
+        receivable: receivable / 100,
+        credit_owed: credit / 100,
+        expenses: expenses.reduce((n: number, e: any) => n + cents(e.amount), 0) / 100,
+        purchases: purchases.reduce((n: number, pu: any) => n + cents(pu.totalAmount), 0) / 100,
+      };
+    })
+  );
+
+  // Guarded restore/reset placeholders — real protected reset is at POST /api/admin/reset
+  router.post('/finance/restore/:id', requireSuperAdmin, reauth, (_req: any, res: any) =>
+    res.status(409).json({
+      error: 'Use Server Backups to export verified snapshots. Direct destructive restore requires offline pg_restore verification to prevent cross-brand corruption.',
+    })
+  );
+  router.post('/finance/reset/:id', requireSuperAdmin, reauth, (_req: any, res: any) =>
+    res.status(409).json({
+      error: 'Use POST /api/admin/reset with scope, pre-reset backup, and confirmation phrase.',
+    })
+  );
 }

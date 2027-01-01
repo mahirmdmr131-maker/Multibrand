@@ -26,10 +26,9 @@ export const getApiUrl = () => {
     const storedUrl = localStorage.getItem('am_server_ip')?.trim();
     if (storedUrl) return storedUrl.replace(/\/+$/, '');
 
-    // When the PWA is served by the LAN server itself, use the current origin.
-    // This keeps the PWA/API on the same host and port automatically.
+    // When served by the web server itself (including localhost in dev), use the current origin.
     const origin = window.location.origin;
-    if (origin && /^https?:\/\//i.test(origin) && !/^(?:https?:\/\/)?localhost(?::\d+)?$/i.test(origin)) {
+    if (origin && /^https?:\/\//i.test(origin) && !origin.includes('capacitor')) {
       return origin.replace(/\/+$/, '');
     }
   }
@@ -41,6 +40,38 @@ export const getApiEndpoint = (path: string): string => {
   return `${base}${path.startsWith('/') ? path : `/${path}`}`;
 };
 
+
+export const hasAuthToken = (): boolean =>
+  typeof window !== 'undefined' && Boolean(localStorage.getItem('am_auth_token')?.trim());
+
+const notifyAuthExpired = (message?: string) => {
+  if (typeof window === 'undefined') return;
+  const hadToken = Boolean(localStorage.getItem('am_auth_token'));
+  localStorage.removeItem('am_auth_token');
+  if (socket) {
+    try { socket.disconnect(); } catch {}
+    socket = null;
+    currentSocketUrl = '';
+  }
+  if (hadToken) {
+    window.dispatchEvent(
+      new CustomEvent('am:auth-expired', {
+        detail: { message: message || 'Your session has expired. Please sign in again.' },
+      })
+    );
+  }
+};
+
+const makeApiError = (res: Response, payload: any, fallbackMessage: string) => {
+  const message = payload?.error || fallbackMessage;
+  if (res.status === 401) notifyAuthExpired(message);
+  const error: any = new Error(message);
+  error.status = res.status;
+  error.isAuthError = res.status === 401;
+  error.code = payload?.code;
+  error.brands = payload?.brands;
+  return error;
+};
 
 const getHeaders = () => {
   const token = typeof window !== 'undefined' ? localStorage.getItem('am_auth_token') : null;
@@ -86,7 +117,7 @@ export const syncBusinessSettingsToServer = async (business: any, extra?: any) =
     body: JSON.stringify({ data: business, ...(extra || {}) })
   });
   const payload = await res.json().catch(() => null);
-  if (!res.ok) throw new Error(payload?.error || `Business settings save failed (${res.status})`);
+  if (!res.ok) throw makeApiError(res, payload, `Business settings save failed (${res.status})`);
   return payload;
 };
 
@@ -130,6 +161,16 @@ export const syncLogoToPostgres = async (business: any, logo: string | null) => 
   return syncBusinessSettingsToServer(updatedBusiness);
 };
 
+export const fetchBusinessSettingsFromServer = async () => {
+  try {
+    const res = await fetch(`${getApiUrl()}/api/business-settings`, { headers: getHeaders() });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+};
+
 export const fetchLogoFromPostgres = async () => {
   const business = await fetchBusinessSettingsFromServer();
   return business?.logo || null;
@@ -137,7 +178,14 @@ export const fetchLogoFromPostgres = async () => {
 
 export const fetchInitialData = async () => {
   try {
+    const token = typeof window !== 'undefined' ? localStorage.getItem('am_auth_token') : null;
+    if (!token) return null;
     const res = await fetch(`${getApiUrl()}/api/sync`, { headers: getHeaders() });
+    if (res.status === 401) {
+      const payload = await res.json().catch(() => null);
+      notifyAuthExpired(payload?.error);
+      return null;
+    }
     if (!res.ok) throw new Error(`Failed to fetch from server (${res.status})`);
     return await res.json();
   } catch (error) {
@@ -198,6 +246,8 @@ let currentSocketUrl: string = '';
 
 export const getSocket = (): Socket | null => {
   if (typeof window === 'undefined') return null;
+  const token = localStorage.getItem('am_auth_token');
+  if (!token) return null;
   const targetUrl = getApiUrl();
 
   if (!socket || currentSocketUrl !== targetUrl) {
@@ -274,7 +324,7 @@ export const syncEntityToServer = async (endpoint: string, data: any) => {
     method: 'POST', headers: getHeaders(), body: JSON.stringify(payload)
   });
   const result = await res.json().catch(() => null);
-  if (!res.ok) throw new Error(result?.error || `PostgreSQL ${endpoint} write failed (${res.status})`);
+  if (!res.ok) throw makeApiError(res, result, `PostgreSQL ${endpoint} write failed (${res.status})`);
   nanduConnector.syncEntity(endpoint, data).catch(err => console.error('Nandu sync err', err));
   return result;
 };
@@ -282,7 +332,10 @@ export const syncEntityToServer = async (endpoint: string, data: any) => {
 export const deleteEntityFromServer = async (endpoint: string, id: string) => {
   broadcastClientMutation(endpoint, 'delete', undefined, id);
   const res = await fetch(`${getApiUrl()}/api/${endpoint}/${id}`, { method: 'DELETE', headers: getHeaders() });
-  if (!res.ok) throw new Error(`PostgreSQL ${endpoint} delete failed (${res.status})`);
+  if (!res.ok) {
+    const result = await res.json().catch(() => null);
+    throw makeApiError(res, result, `PostgreSQL ${endpoint} delete failed (${res.status})`);
+  }
 };
 
 // Aliases matching entity sync methods
@@ -428,6 +481,223 @@ export const requeueStalePrintJobs = async (maxAgeMs = 10 * 60 * 1000, agentKey?
   const data = await res.json().catch(() => null); if (!res.ok) throw new Error(data?.error || 'Failed to requeue stale print jobs'); return data;
 };
 
-export const checkoutOnServer = async (sale:any) => {const r=await fetch(getApiEndpoint('/api/checkout'),{method:'POST',headers:getHeaders(),body:JSON.stringify(sale)});const result=await r.json();if(!r.ok)throw new Error(result.error||'Checkout failed');return result;};
-export const listBrands = async () => { const r = await fetch(getApiEndpoint('/api/brands'), {headers:getHeaders()}); if (!r.ok) throw new Error('Cannot load brands'); return r.json(); };
-export const saveBrand = async (brand: any) => { const r = await fetch(getApiEndpoint('/api/brands'), {method:'POST',headers:getHeaders(),body:JSON.stringify(brand)}); if (!r.ok) throw new Error((await r.json().catch(() => null))?.error || 'Cannot save brand'); return r.json(); };
+export const checkoutOnServer = async (sale: any) => {
+  const r = await fetch(getApiEndpoint('/api/checkout'), {
+    method: 'POST',
+    headers: getHeaders(),
+    body: JSON.stringify(sale),
+  });
+  const result = await r.json().catch(() => null);
+  if (!r.ok) {
+    throw makeApiError(r, result, 'Checkout failed');
+  }
+  return result;
+};
+
+export const fetchCheckoutGroup = async (checkoutId: string) => {
+  const r = await fetch(getApiEndpoint(`/api/checkout/${encodeURIComponent(checkoutId)}`), { headers: getHeaders() });
+  const data = await r.json().catch(() => null);
+  if (!r.ok) throw new Error(data?.error || 'Cannot load checkout group');
+  return data;
+};
+
+export const listBrands = async () => {
+  const r = await fetch(getApiEndpoint('/api/brands'), { headers: getHeaders() });
+  if (!r.ok) throw new Error('Cannot load brands');
+  return r.json();
+};
+
+export const listMyBrands = async () => {
+  const r = await fetch(getApiEndpoint('/api/my-brands'), { headers: getHeaders() });
+  if (!r.ok) throw new Error('Cannot load accessible brands');
+  return r.json();
+};
+
+export const saveBrand = async (brand: any) => {
+  const r = await fetch(getApiEndpoint('/api/brands'), {
+    method: 'POST',
+    headers: getHeaders(),
+    body: JSON.stringify(brand),
+  });
+  const data = await r.json().catch(() => null);
+  if (!r.ok) throw new Error(data?.error || 'Cannot save brand');
+  return data;
+};
+
+export const deleteBrandFromServer = async (id: string) => {
+  const r = await fetch(getApiEndpoint(`/api/brands/${encodeURIComponent(id)}`), {
+    method: 'DELETE',
+    headers: getHeaders(),
+  });
+  const data = await r.json().catch(() => null);
+  if (!r.ok) throw new Error(data?.error || 'Cannot delete brand');
+  return data;
+};
+
+export const fetchUserBrandAccess = async (userId: string | number) => {
+  const r = await fetch(getApiEndpoint(`/api/users/${encodeURIComponent(String(userId))}/brands`), { headers: getHeaders() });
+  const data = await r.json().catch(() => null);
+  if (!r.ok) throw new Error(data?.error || 'Cannot load brand access');
+  return data as { userId: number; brandIds: string[] };
+};
+
+export const saveUserBrandAccess = async (userId: string | number, brandIds: string[]) => {
+  const r = await fetch(getApiEndpoint(`/api/finance/access/${encodeURIComponent(String(userId))}`), {
+    method: 'PUT',
+    headers: getHeaders(),
+    body: JSON.stringify({ brandIds }),
+  });
+  const data = await r.json().catch(() => null);
+  if (!r.ok) throw new Error(data?.error || 'Cannot update brand access');
+  return data;
+};
+
+export const fetchServerAuditLogs = async (params?: { brandId?: string; category?: string; q?: string }) => {
+  const qs = new URLSearchParams();
+  if (params?.brandId) qs.set('brandId', params.brandId);
+  if (params?.category) qs.set('category', params.category);
+  if (params?.q) qs.set('q', params.q);
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  const r = await fetch(getApiEndpoint(`/api/audit-logs${suffix}`), { headers: getHeaders() });
+  const data = await r.json().catch(() => null);
+  if (!r.ok) throw new Error(data?.error || 'Cannot load audit logs');
+  return data;
+};
+
+export const importProductsToServer = async (products: any[]) => {
+  const r = await fetch(getApiEndpoint('/api/products/import'), {
+    method: 'POST',
+    headers: getHeaders(),
+    body: JSON.stringify({ products }),
+  });
+  const data = await r.json().catch(() => null);
+  if (!r.ok) throw new Error(data?.error || 'Product import failed');
+  return data;
+};
+
+export const bulkUpdateProductsOnServer = async (products: any[]) => {
+  const r = await fetch(getApiEndpoint('/api/products/bulk'), {
+    method: 'POST',
+    headers: getHeaders(),
+    body: JSON.stringify({ products }),
+  });
+  const data = await r.json().catch(() => null);
+  if (!r.ok) throw new Error(data?.error || 'Bulk update failed');
+  return data;
+};
+
+export const transferProductBrandOnServer = async (productId: string, brandId: string, reason: string) => {
+  const r = await fetch(getApiEndpoint(`/api/products/${encodeURIComponent(productId)}/transfer-brand`), {
+    method: 'POST',
+    headers: getHeaders(),
+    body: JSON.stringify({ brandId, reason }),
+  });
+  const data = await r.json().catch(() => null);
+  if (!r.ok) throw new Error(data?.error || 'Brand transfer failed');
+  return data;
+};
+
+export const fetchStockMovements = async (brandId?: string) => {
+  const suffix = brandId && brandId !== 'all' ? `?brandId=${encodeURIComponent(brandId)}` : '';
+  const r = await fetch(getApiEndpoint(`/api/inventory/movements${suffix}`), { headers: getHeaders() });
+  const data = await r.json().catch(() => null);
+  if (!r.ok) throw new Error(data?.error || 'Cannot load stock movements');
+  return data;
+};
+
+export const adjustInventoryOnServer = async (payload: { productId: string; quantityDelta: number; reason: string; warehouseId?: string }) => {
+  const r = await fetch(getApiEndpoint('/api/inventory/adjust'), {
+    method: 'POST',
+    headers: getHeaders(),
+    body: JSON.stringify(payload),
+  });
+  const data = await r.json().catch(() => null);
+  if (!r.ok) throw new Error(data?.error || 'Stock adjustment failed');
+  return data;
+};
+
+export const transferInventoryOnServer = async (payload: { fromProductId: string; toProductId?: string; quantity: number; fromWarehouseId?: string; toWarehouseId?: string; reason: string }) => {
+  const r = await fetch(getApiEndpoint('/api/inventory/transfer'), {
+    method: 'POST',
+    headers: getHeaders(),
+    body: JSON.stringify(payload),
+  });
+  const data = await r.json().catch(() => null);
+  if (!r.ok) throw new Error(data?.error || 'Stock transfer failed');
+  return data;
+};
+
+export const cancelSaleOnServer = async (saleId: string, reason: string) => {
+  const r = await fetch(getApiEndpoint(`/api/sales/${encodeURIComponent(saleId)}/cancel`), {
+    method: 'POST',
+    headers: getHeaders(),
+    body: JSON.stringify({ reason }),
+  });
+  const data = await r.json().catch(() => null);
+  if (!r.ok) throw new Error(data?.error || 'Invoice cancellation failed');
+  return data;
+};
+
+export const recordFinanceAdjustment = async (kind: 'receipt' | 'refund' | 'return', payload: any) => {
+  const r = await fetch(getApiEndpoint(`/api/finance/${kind}`), {
+    method: 'POST',
+    headers: getHeaders(),
+    body: JSON.stringify({ id: crypto.randomUUID(), ...payload }),
+  });
+  const data = await r.json().catch(() => null);
+  if (!r.ok) throw new Error(data?.error || `${kind} failed`);
+  return data;
+};
+
+export const listServerBackups = async () => {
+  const r = await fetch(getApiEndpoint('/api/backups'), { headers: getHeaders() });
+  const data = await r.json().catch(() => null);
+  if (!r.ok) throw new Error(data?.error || 'Cannot list backups');
+  return data;
+};
+
+export const createServerBackup = async (scope: string = 'all') => {
+  const r = await fetch(getApiEndpoint('/api/backups/create'), {
+    method: 'POST',
+    headers: getHeaders(),
+    body: JSON.stringify({ scope }),
+  });
+  const data = await r.json().catch(() => null);
+  if (!r.ok) throw new Error(data?.error || 'Backup creation failed');
+  return data;
+};
+
+export const downloadServerBackup = async (filename: string) => {
+  const r = await fetch(getApiEndpoint(`/api/backups/${encodeURIComponent(filename)}`), { headers: getHeaders() });
+  if (!r.ok) throw new Error('Backup download failed');
+  const blob = await r.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.style.display = 'none';
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => {
+    if (document.body.contains(a)) document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  }, 5000);
+};
+
+export const protectedAdminReset = async (payload: {
+  scope: 'brand' | 'module' | 'full';
+  brandId?: string;
+  modules?: Record<string, boolean>;
+  password: string;
+  confirmation: string;
+}) => {
+  const r = await fetch(getApiEndpoint('/api/admin/reset'), {
+    method: 'POST',
+    headers: getHeaders(),
+    body: JSON.stringify(payload),
+  });
+  const data = await r.json().catch(() => null);
+  if (!r.ok) throw new Error(data?.error || 'Reset failed');
+  return data;
+};
+
